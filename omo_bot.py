@@ -27,6 +27,12 @@ import discord
 from discord import app_commands
 
 from omo_index import OmoHybridSearchEngine
+from omo_media import (
+    ServiceConfig,
+    add_service_cli_args,
+    normalize_http_endpoint,
+    parse_service_config_or_error,
+)
 from sync_channel import DEFAULT_PROD_DB, run_sync_cycle
 
 SYNC_INTERVAL_HOURS = 12.0
@@ -51,35 +57,22 @@ SCOPE_TO_KINDS: dict[str, set[str] | None] = {
 }
 
 
-def _safe_inline_text(raw: str, max_len: int = 160) -> str:
+def _safe_inline_text(raw: str, max_len: int = 160, *, for_link_label: bool = False) -> str:
     """
-    Strips control/bidi/line-break chars, escapes Discord markdown (including nested
-    masked-link brackets without double-escaping or mangling normal title parentheses),
-    and defangs embedded URLs/invites so echoed text never spoofs links or auto-embeds.
+    Strips control/bidi/line-break chars, escapes Discord markdown/mentions, and defangs
+    embedded URLs/invites. When `for_link_label=True`, converts ASCII `[` / `]` to `［` / `］`
+    so `[tag]` in titles never breaks Discord's `[**label**](url)` masked-link parser.
     """
     cleaned = CONTROL_AND_BIDI_RE.sub(" ", str(raw or ""))
+    if for_link_label:
+        cleaned = cleaned.replace("[", "［").replace("]", "］")
+    cleaned = cleaned.replace("<", "‹").replace(">", "›")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 3].rstrip() + "..."
     escaped = discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned), ignore_links=False)
-    escaped = UNESCAPED_BRACKET_RE.sub(r"\\\1", escaped).replace("<", "‹").replace(">", "›")
-    escaped = URL_SCHEME_DEFANG_RE.sub(lambda m: f"{m.group(1)}://\u200b", escaped)
-    escaped = INVITE_DEFANG_RE.sub(lambda m: f"{m.group(1)}/\u200b", escaped)
-    return escaped
-
-
-def _safe_link_label(raw: str, max_len: int = 125) -> str:
-    """
-    Sanitizes text destined to sit inside a Discord masked link `[**label**](url)`.
-    Converts ASCII `[` / `]` to fullwidth `［` / `］` so stream titles containing
-    `[tag]` render cleanly without breaking Discord's link parser or exposing `\\[`.
-    """
-    cleaned = CONTROL_AND_BIDI_RE.sub(" ", str(raw or ""))
-    cleaned = cleaned.replace("[", "［").replace("]", "］").replace("<", "‹").replace(">", "›")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 3].rstrip() + "..."
-    escaped = discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned), ignore_links=False)
+    if not for_link_label:
+        escaped = UNESCAPED_BRACKET_RE.sub(r"\\\1", escaped)
     escaped = URL_SCHEME_DEFANG_RE.sub(lambda m: f"{m.group(1)}://\u200b", escaped)
     escaped = INVITE_DEFANG_RE.sub(lambda m: f"{m.group(1)}/\u200b", escaped)
     return escaped
@@ -92,7 +85,7 @@ def _format_hit_line(hit: dict, suppress_embed: bool) -> str:
     Discord unfurls `[**title**](url)` for the #1 hit, while `[**title**](<url>)`
     suppresses extra embeds for the 'See also' items.
     """
-    title = _safe_link_label(hit.get("title") or "Untitled", max_len=125)
+    title = _safe_inline_text(hit.get("title") or "Untitled", max_len=125, for_link_label=True)
     date = _safe_inline_text(hit.get("upload_date") or "", max_len=20)
     kind = hit.get("kind") if hit.get("kind") in ("video", "stream", "short") else "video"
     meta_paren = f"({date} {kind})" if date else f"({kind})"
@@ -141,10 +134,11 @@ def format_discord_search_reply(query: str, hits: list[dict], scope: str = "all"
 
 
 class OmoSearchBot(discord.Client):
-    def __init__(self, engine: OmoHybridSearchEngine):
+    def __init__(self, engine: OmoHybridSearchEngine, services: ServiceConfig | None = None):
         super().__init__(intents=discord.Intents.none(), allowed_mentions=NO_MENTIONS)
         self.tree = app_commands.CommandTree(self)
         self.engine = engine
+        self.services = services
         self.search_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
         self._sync_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-sync")
         self._sync_task: asyncio.Task | None = None
@@ -178,6 +172,9 @@ class OmoSearchBot(discord.Client):
         await super().close()
 
     async def _periodic_sync_loop(self) -> None:
+        if self.services is None:
+            return
+        services = self.services
         await self.wait_until_ready()
         loop = asyncio.get_running_loop()
         while not self.is_closed():
@@ -187,7 +184,7 @@ class OmoSearchBot(discord.Client):
                     print("[omo-bot] Starting scheduled 12h @omoimei video sync...", flush=True)
                     stats = await loop.run_in_executor(
                         self._sync_executor,
-                        lambda: run_sync_cycle(db_path=self.engine.db_path, blocking_lock=False),
+                        lambda: run_sync_cycle(services=services, db_path=self.engine.db_path, blocking_lock=False),
                     )
                     print(f"[omo-bot] 12h sync complete: {stats}", flush=True)
                 except asyncio.CancelledError:
@@ -201,9 +198,9 @@ class OmoSearchBot(discord.Client):
                         print(f"[omo-bot] Reload error: {e}", flush=True)
 
 
-def build_bot(db_path: Path) -> OmoSearchBot:
-    engine = OmoHybridSearchEngine(db_path=db_path)
-    bot = OmoSearchBot(engine=engine)
+def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
+    engine = OmoHybridSearchEngine(db_path=db_path, omnievie_url=services.omnievie_url)
+    bot = OmoSearchBot(engine=engine, services=services)
 
     @bot.tree.command(name="omo", description="Search @omoimei videos")
     @app_commands.describe(
@@ -297,11 +294,18 @@ def main():
     parser.add_argument("--db", default=str(DEFAULT_PROD_DB), help="Path to SQLite search DB")
     parser.add_argument("--cli-query", default="", help="Run a one-shot CLI test query and print the exact Discord reply")
     parser.add_argument("--cli-filter", default="all", choices=list(SCOPE_TO_KINDS.keys()))
+    add_service_cli_args(parser)
     args = parser.parse_args()
 
     db_p = Path(args.db)
     if args.cli_query:
-        engine = OmoHybridSearchEngine(db_path=db_p)
+        if not (args.omnievie_url or "").strip():
+            parser.error("the following service flags are required for --cli-query: --omnievie-url")
+        try:
+            omnievie_url = normalize_http_endpoint(args.omnievie_url, "--omnievie-url")
+        except ValueError as e:
+            parser.error(str(e))
+        engine = OmoHybridSearchEngine(db_path=db_p, omnievie_url=omnievie_url)
         try:
             hits = engine.search(
                 args.cli_query,
@@ -314,13 +318,14 @@ def main():
             engine.evie_client.close()
         return
 
+    services = parse_service_config_or_error(parser, args)
     token = _load_bot_token(args.token_file)
     if not token:
         raise SystemExit(
             "Error: Discord bot token required. Set OMO_DISCORD_TOKEN env var or pass --token-file /path/to/token."
         )
 
-    bot = build_bot(db_path=db_p)
+    bot = build_bot(db_path=db_p, services=services)
     bot.run(token)
 
 

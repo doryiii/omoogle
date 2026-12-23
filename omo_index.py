@@ -14,7 +14,6 @@ from __future__ import annotations
 import base64
 import difflib
 import json
-import os
 import re
 import sqlite3
 import threading
@@ -27,9 +26,7 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
-from omo_media import VALID_YT_ID_RE, VideoMeta, format_hhmmss, resolve_safe_frame_path
-
-OMNIEVIE_URL = os.environ.get("OMNIEVIE_URL", "http://192.168.1.213:8092")
+from omo_media import VALID_YT_ID_RE, VideoMeta, format_hhmmss, normalize_http_endpoint, resolve_safe_frame_path
 
 NOISE_THETA = 0.38
 NOISE_BETA = 2.5
@@ -120,12 +117,15 @@ def ensure_omo_schema(conn: sqlite3.Connection) -> None:
             kind TEXT,
             duration_s REAL,
             path TEXT,
-            description TEXT,
-            tags TEXT,
             indexed_at INTEGER
         )
         """
     )
+    vid_cols = {r[1] for r in cur.execute("PRAGMA table_info(videos)").fetchall()}
+    for legacy_col in ("description", "tags"):
+        if legacy_col in vid_cols:
+            cur.execute(f"ALTER TABLE videos DROP COLUMN {legacy_col}")
+
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS segments (
@@ -155,7 +155,6 @@ def ensure_omo_schema(conn: sqlite3.Connection) -> None:
             field TEXT NOT NULL,
             modality TEXT NOT NULL,
             k INTEGER NOT NULL,
-            avg_f16 BLOB NOT NULL,
             codes_i8 BLOB NOT NULL,
             cluster_spans_json TEXT,
             group_times_json TEXT,
@@ -163,6 +162,9 @@ def ensure_omo_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    evie_cols = {r[1] for r in cur.execute("PRAGMA table_info(evie_records)").fetchall()}
+    if "avg_f16" in evie_cols:
+        cur.execute("ALTER TABLE evie_records DROP COLUMN avg_f16")
 
     cur.execute(
         """
@@ -243,8 +245,8 @@ def upsert_video_and_segments(
     cur.execute(
         """
         INSERT OR REPLACE INTO videos
-        (video_id, upload_date, clean_title, raw_title, hashtags, kind, duration_s, path, description, tags, indexed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (video_id, upload_date, clean_title, raw_title, hashtags, kind, duration_s, path, indexed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             meta.video_id,
@@ -255,8 +257,6 @@ def upsert_video_and_segments(
             meta.kind,
             round(meta.duration_s, 2),
             str(meta.path),
-            meta.description,
-            ", ".join(meta.tags),
             now_ts,
         ),
     )
@@ -317,21 +317,6 @@ def upsert_video_and_segments(
     return seg_ids
 
 
-def copy_metadata_db(src_db: Path, dst_db: Path) -> None:
-    """Clones videos + segments + FTS tables into dst_db (clearing stored vectors)."""
-    if dst_db.exists():
-        dst_db.unlink()
-    src = sqlite3.connect(str(src_db), timeout=30.0)
-    dst = sqlite3.connect(str(dst_db), timeout=30.0)
-    try:
-        src.backup(dst)
-        dst.execute("DELETE FROM evie_records")
-        dst.commit()
-    finally:
-        src.close()
-        dst.close()
-
-
 # ---------------------------------------------------------------------------
 # Field Builders & OmniEVIE-4B HTTP Client
 # ---------------------------------------------------------------------------
@@ -373,23 +358,22 @@ def build_segment_text_fields(seg_row: dict, vid_row: dict) -> dict[str, str]:
     return fields
 
 
-def _validate_packed_evie_item(item: dict) -> tuple[int, bytes, bytes]:
+def _validate_packed_evie_item(item: dict) -> tuple[int, bytes]:
     k = int(item["k"])
     dim = int(item.get("dim", EVIE_DIM))
-    avg_bytes = base64.b64decode(item["avg_f16_b64"])
     codes_bytes = base64.b64decode(item["codes_b64"])
     if not (1 <= k <= EVIE_MAX_K) or dim != EVIE_DIM:
         raise ValueError(f"Invalid OmniEVIE shape k={k}, dim={dim}")
-    if len(codes_bytes) != k * EVIE_DIM or len(avg_bytes) != EVIE_DIM * 2:
-        raise ValueError(f"Invalid OmniEVIE payload lengths codes={len(codes_bytes)}, avg={len(avg_bytes)}")
-    return k, avg_bytes, codes_bytes
+    if len(codes_bytes) != k * EVIE_DIM:
+        raise ValueError(f"Invalid OmniEVIE payload length codes={len(codes_bytes)}")
+    return k, codes_bytes
 
 
 class OmniEVIEClient:
-    """Thread-safe pooled HTTP client for OmniEVIE-4B FastAPI server on DGX Spark (:8092)."""
+    """Thread-safe pooled HTTP client for the OmniEVIE-4B FastAPI server."""
 
-    def __init__(self, base_url: str = OMNIEVIE_URL):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str):
+        self.base_url = normalize_http_endpoint(base_url, "--omnievie-url")
         self.sess = requests.Session()
         self.sess.trust_env = False
         adapter = HTTPAdapter(pool_connections=2, pool_maxsize=12)
@@ -454,10 +438,10 @@ class OmniEVIEClient:
 # Indexing Segments With OmniEVIE-4B (Zero Lock Held During Network Calls)
 # ---------------------------------------------------------------------------
 
-def embed_pending_segments(db_path: Path, force: bool = False) -> dict:
+def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False) -> dict:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    client_evie = OmniEVIEClient()
+    client_evie = OmniEVIEClient(omnievie_url)
     try:
         ensure_omo_schema(conn)
         cur = conn.cursor()
@@ -506,22 +490,21 @@ def embed_pending_segments(db_path: Path, force: bool = False) -> dict:
                     f_bytes = [p.read_bytes() for p, _ in kfs_valid]
                     f_times = [t for _, t in kfs_valid]
                     clip_res = client_evie.encode_video_clip(f_bytes, f_times)
-                    k_v, avg_v, codes_v = _validate_packed_evie_item(clip_res)
+                    k_v, codes_v = _validate_packed_evie_item(clip_res)
                     clip_payload = (
                         k_v,
-                        avg_v,
                         codes_v,
                         json.dumps(clip_res["cluster_spans"]),
                         json.dumps(clip_res["group_times"]),
                     )
 
                 missing_t = [f for f in tfields if force or f not in have]
-                text_payloads: list[tuple[str, int, bytes, bytes]] = []
+                text_payloads: list[tuple[str, int, bytes]] = []
                 if missing_t:
                     enc_items = client_evie.encode_texts([tfields[f] for f in missing_t])
                     for fname, item in zip(missing_t, enc_items):
-                        k_t, avg_t, codes_t = _validate_packed_evie_item(item)
-                        text_payloads.append((fname, k_t, avg_t, codes_t))
+                        k_t, codes_t = _validate_packed_evie_item(item)
+                        text_payloads.append((fname, k_t, codes_t))
             except Exception as e:
                 failed += 1
                 print(f"  [omnievie] WARNING: failed segment seg_id={sid}: {e}", flush=True)
@@ -534,19 +517,19 @@ def embed_pending_segments(db_path: Path, force: bool = False) -> dict:
                 cur.execute(
                     """
                     INSERT OR REPLACE INTO evie_records
-                    (seg_id, field, modality, k, avg_f16, codes_i8, cluster_spans_json, group_times_json)
-                    VALUES (?, 'visual_clip', 'video', ?, ?, ?, ?, ?)
+                    (seg_id, field, modality, k, codes_i8, cluster_spans_json, group_times_json)
+                    VALUES (?, 'visual_clip', 'video', ?, ?, ?, ?)
                     """,
                     (sid, *clip_payload),
                 )
-            for fname, k_t, avg_t, codes_t in text_payloads:
+            for fname, k_t, codes_t in text_payloads:
                 cur.execute(
                     """
                     INSERT OR REPLACE INTO evie_records
-                    (seg_id, field, modality, k, avg_f16, codes_i8, cluster_spans_json, group_times_json)
-                    VALUES (?, ?, 'text', ?, ?, ?, NULL, NULL)
+                    (seg_id, field, modality, k, codes_i8, cluster_spans_json, group_times_json)
+                    VALUES (?, ?, 'text', ?, ?, NULL, NULL)
                     """,
-                    (sid, fname, k_t, avg_t, codes_t),
+                    (sid, fname, k_t, codes_t),
                 )
             conn.commit()
 
@@ -690,10 +673,10 @@ def localize_evie_clip_timestamp(
 # ---------------------------------------------------------------------------
 
 class OmoHybridSearchEngine:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, omnievie_url: str):
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
-        self.evie_client = OmniEVIEClient()
+        self.evie_client = OmniEVIEClient(omnievie_url)
         self._loaded_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
 
         self.videos: dict[str, dict] = {}

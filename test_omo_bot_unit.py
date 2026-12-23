@@ -23,7 +23,6 @@ from omo_bot import (
     SCOPE_TO_KINDS,
     SYNC_INTERVAL_HOURS,
     _safe_inline_text,
-    _safe_link_label,
     format_discord_search_reply,
 )
 from omo_index import (
@@ -37,6 +36,7 @@ from omo_index import (
 )
 from omo_media import (
     PTS_TIME_RE,
+    ServiceConfig,
     VideoMeta,
     build_video_segments,
     compute_dhash64,
@@ -278,7 +278,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
             },
         ]
         # Masked-link labels never contain raw ASCII '[' or ']' that could break [**label**](url)
-        lbl = _safe_link_label("[[Evil](https://evil.example)]")
+        lbl = _safe_inline_text("[[Evil](https://evil.example)]", for_link_label=True)
         self.assertNotIn("[", lbl)
         self.assertNotIn("]", lbl)
 
@@ -322,7 +322,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
             tmp_db = Path(tf.name)
         try:
             self.assertEqual(tmp_db.stat().st_size, 0)
-            eng = OmoHybridSearchEngine(tmp_db)
+            eng = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
             self.assertEqual(len(eng.seg_ids), 0)
 
             meta = VideoMeta(
@@ -373,18 +373,92 @@ class TestOmoMediaAndBot(unittest.TestCase):
                 if p.exists():
                     p.unlink()
 
-    def test_fts_operator_safety_on_eval_db(self):
-        eval_db = Path("/home/dory/workspace/omoimei/omo_eval_omnievie.db")
-        if not eval_db.exists():
-            self.skipTest("omo_eval_omnievie.db not present")
-        engine = OmoHybridSearchEngine(eval_db)
+    def test_fts_operator_safety_and_legacy_schema_migration(self):
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+            tmp_db = Path(tf.name)
         try:
-            for bad_q in ['"unclosed quote OR NEAR(a b) * ^ :', "AND OR NOT () {}", "Blåhaj Pokémon レッツノート"]:
-                porter, trigram, _ = engine._fts_scores(bad_q, engine.segments, engine.videos)
-                self.assertIsInstance(porter, dict)
-                self.assertIsInstance(trigram, dict)
+            # Seed legacy schema with description, tags, and avg_f16 NOT NULL to test seamless migration
+            conn = sqlite3.connect(str(tmp_db))
+            conn.execute(
+                "CREATE TABLE videos (video_id TEXT PRIMARY KEY, upload_date TEXT, clean_title TEXT, "
+                "raw_title TEXT, hashtags TEXT, kind TEXT, duration_s REAL, path TEXT, "
+                "description TEXT, tags TEXT, indexed_at INTEGER)"
+            )
+            conn.execute(
+                "CREATE TABLE evie_records (seg_id INTEGER NOT NULL, field TEXT NOT NULL, modality TEXT NOT NULL, "
+                "k INTEGER NOT NULL, avg_f16 BLOB NOT NULL, codes_i8 BLOB NOT NULL, "
+                "cluster_spans_json TEXT, group_times_json TEXT, PRIMARY KEY (seg_id, field))"
+            )
+            ensure_omo_schema(conn)
+            vcols = {r[1] for r in conn.execute("PRAGMA table_info(videos)").fetchall()}
+            ecols = {r[1] for r in conn.execute("PRAGMA table_info(evie_records)").fetchall()}
+            self.assertNotIn("description", vcols)
+            self.assertNotIn("tags", vcols)
+            self.assertNotIn("avg_f16", ecols)
+
+            meta = VideoMeta(
+                video_id="vtPOAjYtm0w",
+                path=Path("/tmp/v.webm"),
+                upload_date="2025-05-22",
+                raw_title="Panasonic Let's Note レッツノート",
+                clean_title="Panasonic Let's Note レッツノート",
+                hashtags=["thinkpad"],
+                kind="short",
+                duration_s=45.0,
+            )
+            upsert_video_and_segments(
+                conn,
+                meta,
+                [{"seg_idx": 0, "start_s": 0.0, "end_s": 45.0, "transcript": "Blåhaj Pokémon", "words": [], "keyframes": []}],
+                [{"on_screen_text": "", "visual_props": "", "topic_summary": "Laptop review", "search_queries": []}],
+            )
+            rebuild_omo_fts(conn)
+            conn.close()
+
+            engine = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
+            try:
+                for bad_q in ['"unclosed quote OR NEAR(a b) * ^ :', "AND OR NOT () {}", "Blåhaj Pokémon レッツノート"]:
+                    porter, trigram, _ = engine._fts_scores(bad_q, engine.segments, engine.videos)
+                    self.assertIsInstance(porter, dict)
+                    self.assertIsInstance(trigram, dict)
+            finally:
+                engine.evie_client.close()
         finally:
-            engine.evie_client.close()
+            for ext in ("", "-wal", "-shm"):
+                p = Path(str(tmp_db) + ext)
+                if p.exists():
+                    p.unlink()
+
+    def test_service_config_flag_validation_and_endpoint_normalization(self):
+        cfg = ServiceConfig(
+            omnievie_url="http://localhost:8092/",
+            crispasr_url="http://localhost:9080",
+            vlm_url="http://localhost:8090/",
+            vlm_model=" gemma-4 ",
+        )
+        self.assertEqual(cfg.omnievie_url, "http://localhost:8092")
+        self.assertEqual(cfg.crispasr_url, "http://localhost:9080/v1/audio/transcriptions")
+        self.assertEqual(cfg.vlm_url, "http://localhost:8090/v1/chat/completions")
+        self.assertEqual(cfg.vlm_model, "gemma-4")
+
+        # Explicit custom paths are preserved as-is
+        cfg2 = ServiceConfig(
+            omnievie_url="https://evie.example.com:8443",
+            crispasr_url="https://asr.example.com/custom/transcribe",
+            vlm_url="https://vlm.example.com/v1/chat/completions",
+            vlm_model="Qwen3-VL",
+        )
+        self.assertEqual(cfg2.crispasr_url, "https://asr.example.com/custom/transcribe")
+        self.assertEqual(cfg2.vlm_url, "https://vlm.example.com/v1/chat/completions")
+
+        # Missing or invalid URLs/models fail fast
+        for bad_kwargs in (
+            {"omnievie_url": "", "crispasr_url": "http://a:1", "vlm_url": "http://b:2", "vlm_model": "m"},
+            {"omnievie_url": "localhost:8092", "crispasr_url": "http://a:1", "vlm_url": "http://b:2", "vlm_model": "m"},
+            {"omnievie_url": "http://e:1", "crispasr_url": "http://a:1", "vlm_url": "http://b:2", "vlm_model": "  "},
+        ):
+            with self.assertRaises(ValueError):
+                ServiceConfig(**bad_kwargs)
 
 
 if __name__ == "__main__":

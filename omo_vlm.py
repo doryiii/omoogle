@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-De-fluffed Gemma-4-31B segment analyzer (DGX Spark :8090).
+De-fluffed VLM segment analyzer (OpenAI-compatible /v1/chat/completions).
 Extracts on-screen OCR, distinctive visual props (banning VTuber avatar boilerplate),
 ASR-corrected topic summary, and natural search queries from a segment contact sheet + ASR.
 """
@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import json
-import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -18,10 +17,14 @@ from typing import Optional
 import requests
 from requests.adapters import HTTPAdapter
 
-from omo_media import CACHE_ROOT, VideoMeta, atomic_write_text, build_contact_sheet_jpeg, format_hhmmss
-
-GEMMA4_API_URL = os.environ.get("GEMMA4_API_URL", "http://192.168.1.213:8090/v1/chat/completions")
-GEMMA4_MODEL = os.environ.get("GEMMA4_MODEL", "gemma-4")
+from omo_media import (
+    CACHE_ROOT,
+    VideoMeta,
+    atomic_write_text,
+    build_contact_sheet_jpeg,
+    format_hhmmss,
+    normalize_http_endpoint,
+)
 
 SEGMENT_VLM_SYSTEM_PROMPT = """You are indexing video segments from the tech & gaming VTuber YouTube channel "omoimei" for semantic search.
 You receive a timestamped keyframe contact sheet and the rough ASR audio transcript for one segment.
@@ -74,11 +77,17 @@ def should_analyze_segment_with_vlm(meta: VideoMeta, seg: dict) -> bool:
 def analyze_segment_vlm(
     meta: VideoMeta,
     seg: dict,
+    *,
+    vlm_url: str,
+    vlm_model: str,
     cache_root: Path = CACHE_ROOT / "vlm",
-    api_url: str = GEMMA4_API_URL,
     force: bool = False,
     session: Optional[requests.Session] = None,
 ) -> dict:
+    api_url = normalize_http_endpoint(vlm_url, "--vlm-url", "/v1/chat/completions")
+    model_name = (vlm_model or "").strip()
+    if not model_name:
+        raise ValueError("--vlm-model must not be empty")
     vid_cache = cache_root / meta.video_id
     vid_cache.mkdir(parents=True, exist_ok=True)
     seg_key = f"seg_{int(seg['seg_idx']):04d}_{int(round(seg['start_s']))}.json"
@@ -123,7 +132,7 @@ def analyze_segment_vlm(
             user_lines.append(f"ASR Transcript: {tr if tr else '(no speech / music or gameplay only)'}")
 
             payload = {
-                "model": GEMMA4_MODEL,
+                "model": model_name,
                 "temperature": 0.15 if attempt == 0 else 0.3,
                 "max_tokens": 500 if attempt == 0 else 720,
                 "chat_template_kwargs": {"enable_thinking": False},
@@ -171,6 +180,9 @@ def analyze_segment_vlm(
 def analyze_video_segments_parallel(
     meta: VideoMeta,
     segments: list[dict],
+    *,
+    vlm_url: str,
+    vlm_model: str,
     max_workers: int = 3,
     force: bool = False,
 ) -> list[dict]:
@@ -181,7 +193,15 @@ def analyze_video_segments_parallel(
         sess.mount("https://", adapter)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             fut_to_idx = {
-                pool.submit(analyze_segment_vlm, meta, seg, force=force, session=sess): i
+                pool.submit(
+                    analyze_segment_vlm,
+                    meta,
+                    seg,
+                    vlm_url=vlm_url,
+                    vlm_model=vlm_model,
+                    force=force,
+                    session=sess,
+                ): i
                 for i, seg in enumerate(segments)
             }
             for fut in concurrent.futures.as_completed(fut_to_idx):

@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import tempfile
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -21,11 +22,10 @@ import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-WORKSPACE_DIR = Path("/home/dory/workspace/omoimei")
+WORKSPACE_DIR = Path(__file__).resolve().parent
 VIDS_ROOT = WORKSPACE_DIR / "vids"
 CACHE_ROOT = WORKSPACE_DIR / ".cache"
 FRAMES_ROOT = CACHE_ROOT / "frames"
-CRISPASR_URL = os.environ.get("CRISPASR_URL", "http://127.0.0.1:9080/v1/audio/transcriptions")
 
 VIDEO_EXTS = {".mkv", ".webm", ".mp4", ".mov", ".m4v"}
 VALID_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -48,6 +48,92 @@ FULLWIDTH_MAP = str.maketrans({
     "＜": "<",
     "＞": ">",
 })
+
+
+def normalize_http_endpoint(raw_url: str, flag_name: str, default_path: str = "") -> str:
+    """Validates an explicit http(s) endpoint URL and fills default_path if only host:port was given."""
+    val = (raw_url or "").strip()
+    if not val:
+        raise ValueError(f"{flag_name} must not be empty")
+    parts = urllib.parse.urlsplit(val)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"{flag_name} must be a valid http:// or https:// URL (got {raw_url!r})")
+    if default_path and parts.path in ("", "/"):
+        return f"{parts.scheme}://{parts.netloc}{default_path}"
+    return val.rstrip("/") if not default_path else val
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    omnievie_url: str
+    crispasr_url: str
+    vlm_url: str
+    vlm_model: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "omnievie_url", normalize_http_endpoint(self.omnievie_url, "--omnievie-url"))
+        object.__setattr__(
+            self,
+            "crispasr_url",
+            normalize_http_endpoint(self.crispasr_url, "--crispasr-url", "/v1/audio/transcriptions"),
+        )
+        object.__setattr__(
+            self,
+            "vlm_url",
+            normalize_http_endpoint(self.vlm_url, "--vlm-url", "/v1/chat/completions"),
+        )
+        model = (self.vlm_model or "").strip()
+        if not model:
+            raise ValueError("--vlm-model must not be empty")
+        object.__setattr__(self, "vlm_model", model)
+
+
+def add_service_cli_args(parser) -> None:
+    """Registers the dependent service CLI flags (validated explicitly per subcommand mode)."""
+    parser.add_argument(
+        "--omnievie-url",
+        default="",
+        help="OmniEVIE-4B HTTP server URL (e.g. http://localhost:8092)",
+    )
+    parser.add_argument(
+        "--crispasr-url",
+        default="",
+        help="Crispasr / OpenAI-compatible audio transcriptions URL (e.g. http://localhost:9080/v1/audio/transcriptions)",
+    )
+    parser.add_argument(
+        "--vlm-url",
+        default="",
+        help="OpenAI-compatible VLM chat completions URL (e.g. http://localhost:8090/v1/chat/completions)",
+    )
+    parser.add_argument(
+        "--vlm-model",
+        default="",
+        help="Model name sent to --vlm-url (e.g. gemma-4)",
+    )
+
+
+def parse_service_config_or_error(parser, args) -> ServiceConfig:
+    missing = [
+        flag
+        for flag, val in (
+            ("--omnievie-url", args.omnievie_url),
+            ("--crispasr-url", args.crispasr_url),
+            ("--vlm-url", args.vlm_url),
+            ("--vlm-model", args.vlm_model),
+        )
+        if not (val or "").strip()
+    ]
+    if missing:
+        parser.error(f"the following service flags are required: {', '.join(missing)}")
+    try:
+        return ServiceConfig(
+            omnievie_url=args.omnievie_url,
+            crispasr_url=args.crispasr_url,
+            vlm_url=args.vlm_url,
+            vlm_model=args.vlm_model,
+        )
+    except ValueError as e:
+        parser.error(str(e))
 
 
 def atomic_write_text(target: Path, content: str) -> None:
@@ -109,18 +195,11 @@ class VideoMeta:
     hashtags: list[str]
     kind: str  # "short" | "video" | "stream"
     duration_s: float
-    description: str = ""
-    tags: list[str] = field(default_factory=list)
     chapters: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not VALID_YT_ID_RE.match(self.video_id):
             raise ValueError(f"Invalid YouTube video_id: {self.video_id!r}")
-
-    def youtube_url(self, timestamp_s: Optional[float] = None) -> str:
-        if self.kind != "short" and timestamp_s is not None and timestamp_s >= 2.0:
-            return f"https://youtu.be/{self.video_id}?t={int(round(timestamp_s))}"
-        return f"https://youtu.be/{self.video_id}"
 
 
 def normalize_title(raw: str) -> tuple[str, list[str]]:
@@ -188,18 +267,15 @@ def classify_video_kind(path: Path, duration_s: float, clean_title: str, info: d
     return "video"
 
 
-def discover_videos(vids_root: Path = VIDS_ROOT) -> list[VideoMeta]:
-    results: list[VideoMeta] = []
+def iter_completed_video_files(vids_root: Path = VIDS_ROOT):
+    """Yields (video_id, upload_date, raw_title, path) for completed video files on disk."""
     seen_ids: set[str] = set()
-
     for sub in ("shorts", "videos", "streams", "vids"):
         folder = vids_root / sub
         if not folder.exists() or folder.is_symlink():
             continue
         for p in sorted(folder.iterdir()):
-            if p.is_symlink() or not p.is_file():
-                continue
-            if p.name.endswith((".part", ".ytdl", ".temp")):
+            if p.is_symlink() or not p.is_file() or p.name.endswith((".part", ".ytdl", ".temp")):
                 continue
             if p.suffix.lower() not in VIDEO_EXTS:
                 continue
@@ -209,33 +285,33 @@ def discover_videos(vids_root: Path = VIDS_ROOT) -> list[VideoMeta]:
             vid = m.group("id")
             if vid in seen_ids or not VALID_YT_ID_RE.match(vid):
                 continue
-            dur = probe_duration(p)
-            if not (0.5 < dur <= MAX_DURATION_S):
-                continue
-            raw_title = m.group("title")
-            clean_title, hashtags = normalize_title(raw_title)
-            info = load_info_json(p)
-            desc = str(info.get("description") or "").strip()
-            raw_tags = info.get("tags")
-            tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
-            chapters = info.get("chapters")
-            kind = classify_video_kind(p, dur, clean_title, info)
             seen_ids.add(vid)
-            results.append(
-                VideoMeta(
-                    video_id=vid,
-                    path=p,
-                    upload_date=m.group("date"),
-                    raw_title=raw_title.translate(FULLWIDTH_MAP),
-                    clean_title=clean_title,
-                    hashtags=hashtags,
-                    kind=kind,
-                    duration_s=dur,
-                    description=desc,
-                    tags=tags,
-                    chapters=[c for c in chapters if isinstance(c, dict)] if isinstance(chapters, list) else [],
-                )
+            yield vid, m.group("date"), m.group("title"), p
+
+
+def discover_videos(vids_root: Path = VIDS_ROOT) -> list[VideoMeta]:
+    results: list[VideoMeta] = []
+    for vid, upload_date, raw_title, p in iter_completed_video_files(vids_root):
+        dur = probe_duration(p)
+        if not (0.5 < dur <= MAX_DURATION_S):
+            continue
+        clean_title, hashtags = normalize_title(raw_title)
+        info = load_info_json(p)
+        chapters = info.get("chapters")
+        kind = classify_video_kind(p, dur, clean_title, info)
+        results.append(
+            VideoMeta(
+                video_id=vid,
+                path=p,
+                upload_date=upload_date,
+                raw_title=raw_title.translate(FULLWIDTH_MAP),
+                clean_title=clean_title,
+                hashtags=hashtags,
+                kind=kind,
+                duration_s=dur,
+                chapters=[c for c in chapters if isinstance(c, dict)] if isinstance(chapters, list) else [],
             )
+        )
     return results
 
 
@@ -245,14 +321,15 @@ def discover_videos(vids_root: Path = VIDS_ROOT) -> list[VideoMeta]:
 
 def transcribe_video(
     meta: VideoMeta,
+    crispasr_url: str,
     cache_dir: Path = CACHE_ROOT / "asr",
-    crispasr_url: str = CRISPASR_URL,
     chunk_sec: float = 600.0,
     force: bool = False,
 ) -> dict:
     """
     Returns {"video_id": str, "duration": float, "words": [{"word": str, "start": float, "end": float}], "text": str}
     """
+    crispasr_endpoint = normalize_http_endpoint(crispasr_url, "--crispasr-url", "/v1/audio/transcriptions")
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / f"{meta.video_id}.json"
     if not force and cache_file.exists():
@@ -291,7 +368,7 @@ def transcribe_video(
                 continue
 
             resp = sess.post(
-                crispasr_url,
+                crispasr_endpoint,
                 files={"file": (f"{meta.video_id}_{c_idx}.wav", proc.stdout, "audio/wav")},
                 data={"response_format": "verbose_json"},
                 timeout=(5.0, 300.0),
@@ -503,6 +580,21 @@ def extract_deduped_keyframes(
 # Speech-Aligned Semantic Segmentation + Contact-Sheet Builder
 # ---------------------------------------------------------------------------
 
+def select_top_novelty_frames(frames: list[dict], max_k: int) -> list[dict]:
+    """Keeps the first + last frame and fills up to max_k with highest-novelty cuts in time order."""
+    if len(frames) <= max_k or max_k <= 0:
+        return frames[:max_k] if max_k > 0 else []
+    if max_k == 1:
+        return [frames[len(frames) // 2]]
+    must = {0, len(frames) - 1}
+    ranked_nov = sorted(range(1, len(frames) - 1), key=lambda i: (-int(frames[i].get("novelty", 0)), i))
+    for i in ranked_nov:
+        if len(must) >= max_k:
+            break
+        must.add(i)
+    return [frames[i] for i in sorted(must)]
+
+
 def _chapter_for_time(chapters: list[dict], t_mid: float) -> str:
     for ch in chapters:
         st = _num_or(ch.get("start_time"), 0.0)
@@ -528,17 +620,8 @@ def build_video_segments(
         cands = [kf for kf in keyframes if (s_start - 1.0) <= float(kf["t"]) <= (s_end + 1.0)]
         if not cands and keyframes:
             mid = 0.5 * (s_start + s_end)
-            nearest = min(keyframes, key=lambda kf: abs(float(kf["t"]) - mid))
-            cands = [nearest]
-        if len(cands) <= max_k:
-            return cands
-        must = {0, len(cands) - 1}
-        ranked_nov = sorted(range(1, len(cands) - 1), key=lambda i: (-int(cands[i].get("novelty", 0)), i))
-        for i in ranked_nov:
-            if len(must) >= max_k:
-                break
-            must.add(i)
-        return [cands[i] for i in sorted(must)]
+            cands = [min(keyframes, key=lambda kf: abs(float(kf["t"]) - mid))]
+        return select_top_novelty_frames(cands, max_k)
 
     if meta.kind == "short" or meta.duration_s <= 95.0:
         kfs = _select_segment_frames(0.0, meta.duration_s, max_k=10)
@@ -681,19 +764,7 @@ def build_contact_sheet_jpeg(keyframes: list[dict], max_panels: int = 6, tile_w:
         im.save(buf, format="JPEG", quality=82)
         return buf.getvalue()
 
-    if len(keyframes) > max_panels:
-        must = {0, len(keyframes) - 1}
-        ranked_by_nov = sorted(
-            range(1, len(keyframes) - 1),
-            key=lambda idx: (-int(keyframes[idx].get("novelty", 0)), idx),
-        )
-        for idx in ranked_by_nov:
-            if len(must) >= max_panels:
-                break
-            must.add(idx)
-        chosen = [keyframes[i] for i in sorted(must)]
-    else:
-        chosen = keyframes
+    chosen = select_top_novelty_frames(keyframes, max_panels)
 
     tiles: list[tuple[Image.Image, float]] = []
     for kf in chosen:

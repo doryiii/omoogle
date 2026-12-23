@@ -15,29 +15,66 @@ Features:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 
-from ingest_videos import ingest_one_media
 from omo_index import embed_pending_segments, ensure_omo_schema, upsert_video_and_segments
 from omo_media import (
-    FILENAME_RE,
-    VALID_YT_ID_RE,
-    VIDEO_EXTS,
     VIDS_ROOT,
     WORKSPACE_DIR,
+    ServiceConfig,
+    VideoMeta,
+    add_service_cli_args,
     atomic_write_text,
+    build_video_segments,
     discover_videos,
+    extract_deduped_keyframes,
+    iter_completed_video_files,
+    parse_service_config_or_error,
+    transcribe_video,
 )
+from omo_vlm import analyze_video_segments_parallel
 
 CHANNEL_HANDLE = "https://www.youtube.com/@omoimei"
 ARCHIVE_FILE = VIDS_ROOT / "download_archive.txt"
 DEFAULT_PROD_DB = WORKSPACE_DIR / "omo_search.db"
 SYNC_LOCK_FILE = WORKSPACE_DIR / ".omo_sync.lock"
+
+_asr_lock = threading.Lock()
+
+
+def ingest_one_media(
+    meta: VideoMeta,
+    services: ServiceConfig,
+    force: bool = False,
+) -> tuple[VideoMeta, list[dict], list[dict]]:
+    """Runs serialized Crispasr ASR + concurrent keyframe extraction, segmentation, and VLM analysis."""
+    def _do_asr():
+        with _asr_lock:
+            return transcribe_video(meta, crispasr_url=services.crispasr_url, force=force)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_asr = pool.submit(_do_asr)
+        f_kfs = pool.submit(extract_deduped_keyframes, meta, force=force)
+        asr = f_asr.result()
+        kfs = f_kfs.result()
+    segs = build_video_segments(meta, asr, kfs)
+    vlm_workers = 1 if len(segs) == 1 else 3
+    vlms = analyze_video_segments_parallel(
+        meta,
+        segs,
+        vlm_url=services.vlm_url,
+        vlm_model=services.vlm_model,
+        max_workers=vlm_workers,
+        force=force,
+    )
+    return meta, segs, vlms
 
 
 @contextlib.contextmanager
@@ -72,26 +109,12 @@ def seed_download_archive(vids_root: Path = VIDS_ROOT, archive_file: Path = ARCH
                 ordered_lines.append(ln)
 
     added = 0
-    for sub in ("shorts", "videos", "streams", "vids"):
-        folder = vids_root / sub
-        if not folder.exists() or folder.is_symlink():
-            continue
-        for p in sorted(folder.iterdir()):
-            if p.is_symlink() or not p.is_file() or p.name.endswith((".part", ".ytdl", ".temp")):
-                continue
-            if p.suffix.lower() not in VIDEO_EXTS:
-                continue
-            m = FILENAME_RE.match(p.stem)
-            if not m:
-                continue
-            vid = m.group("id")
-            if not VALID_YT_ID_RE.match(vid):
-                continue
-            entry = f"youtube {vid}"
-            if entry not in existing_set:
-                existing_set.add(entry)
-                ordered_lines.append(entry)
-                added += 1
+    for vid, _, _, _ in iter_completed_video_files(vids_root):
+        entry = f"youtube {vid}"
+        if entry not in existing_set:
+            existing_set.add(entry)
+            ordered_lines.append(entry)
+            added += 1
 
     if added > 0:
         atomic_write_text(archive_file, "\n".join(ordered_lines) + "\n")
@@ -101,10 +124,9 @@ def seed_download_archive(vids_root: Path = VIDS_ROOT, archive_file: Path = ARCH
 def download_new_channel_videos(
     vids_root: Path = VIDS_ROOT,
     archive_file: Path = ARCHIVE_FILE,
-    playlist_end: int = 15,
     rate_limit: str = "8M",
 ) -> dict[str, int]:
-    """Incrementally checks /shorts, /videos, and /streams for new completed uploads."""
+    """Checks /shorts, /videos, and /streams for any uploads not yet in download_archive.txt."""
     seeded = seed_download_archive(vids_root, archive_file)
     if seeded:
         print(f"[sync] Seeded {seeded} existing videos into {archive_file}", flush=True)
@@ -130,7 +152,6 @@ def download_new_channel_videos(
             "--socket-timeout", "30",
             "--trim-filenames", "190",
             "--download-archive", str(archive_file),
-            "--playlist-end", str(int(playlist_end)),
             "--match-filter", "live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live",
             "--write-info-json",
             "--no-overwrites",
@@ -141,7 +162,7 @@ def download_new_channel_videos(
             "--",
             url,
         ]
-        print(f"[sync] Checking {tab_name}: {url} (top {playlist_end})...", flush=True)
+        print(f"[sync] Checking {tab_name}: {url}...", flush=True)
         try:
             proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False, timeout=7200)
             rc_by_tab[tab_name] = proc.returncode
@@ -153,37 +174,7 @@ def download_new_channel_videos(
     return rc_by_tab
 
 
-def backfill_missing_info_json(vids_root: Path = VIDS_ROOT, limit: int = 50) -> int:
-    """Fetches .info.json metadata (chapters, descriptions, tags) for already-downloaded videos."""
-    vids = discover_videos(vids_root)
-    missing = [v for v in vids if not v.path.with_suffix(".info.json").exists()]
-    fetched = 0
-    for v in missing[:limit]:
-        if not VALID_YT_ID_RE.match(v.video_id):
-            continue
-        escaped_stem = str(v.path.resolve().with_suffix("")).replace("%", "%%")
-        out_tmpl = f"{escaped_stem}.%(ext)s"
-        cmd = [
-            "yt-dlp",
-            "--ignore-config",
-            "--socket-timeout", "30",
-            "--skip-download",
-            "--write-info-json",
-            "--no-overwrites",
-            "-o", out_tmpl,
-            "--",
-            f"https://www.youtube.com/watch?v={v.video_id}",
-        ]
-        try:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=120)
-            if proc.returncode == 0 and v.path.with_suffix(".info.json").exists():
-                fetched += 1
-        except subprocess.TimeoutExpired:
-            continue
-    return fetched
-
-
-def index_unindexed_videos(db_path: Path = DEFAULT_PROD_DB) -> dict:
+def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD_DB) -> dict:
     """Discovers completed videos on disk not yet in db_path, ingests them, and embeds pending segments."""
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     t0 = time.time()
@@ -201,7 +192,7 @@ def index_unindexed_videos(db_path: Path = DEFAULT_PROD_DB) -> dict:
             print(f"[sync] Indexing {len(new_vids)} newly discovered videos into {db_path.name}...", flush=True)
             for idx, meta in enumerate(new_vids, start=1):
                 try:
-                    _, segs, vlms = ingest_one_media(meta, force=False)
+                    _, segs, vlms = ingest_one_media(meta, services=services, force=False)
                     non_skipped = [v for v in vlms if not v.get("skipped")]
                     if non_skipped and all("error" in v for v in non_skipped):
                         failed_vids += 1
@@ -224,7 +215,7 @@ def index_unindexed_videos(db_path: Path = DEFAULT_PROD_DB) -> dict:
         conn.close()
 
     # Always run embed_pending_segments (which commits per segment and rebuilds FTS5 at the end)
-    emb_stats = embed_pending_segments(db_path, force=False)
+    emb_stats = embed_pending_segments(db_path, omnievie_url=services.omnievie_url, force=False)
     return {
         "new_videos": ingested_vids,
         "failed_videos": failed_vids,
@@ -235,42 +226,28 @@ def index_unindexed_videos(db_path: Path = DEFAULT_PROD_DB) -> dict:
 
 
 def run_sync_cycle(
+    services: ServiceConfig,
     db_path: Path = DEFAULT_PROD_DB,
-    playlist_end: int = 15,
-    skip_download: bool = False,
     blocking_lock: bool = True,
 ) -> dict:
     with acquire_sync_flock(blocking=blocking_lock) as acquired:
         if not acquired:
             print("[sync] Another sync process holds .omo_sync.lock; skipping overlapping run.", flush=True)
             return {"skipped_locked": True, "new_videos": 0, "embedded_segments": 0}
-        if not skip_download:
-            download_new_channel_videos(playlist_end=playlist_end)
-        return index_unindexed_videos(db_path=db_path)
+        download_new_channel_videos()
+        return index_unindexed_videos(services=services, db_path=db_path)
 
 
 def main():
     parser = argparse.ArgumentParser(description="YouTube sync and incremental OmniEVIE-4B indexer for @omoimei.")
     parser.add_argument("--db", default=str(DEFAULT_PROD_DB))
-    parser.add_argument("--lookback", type=int, default=15, help="How many recent items per tab to check")
-    parser.add_argument("--index-only", action="store_true", help="Index completed files on disk without running yt-dlp")
-    parser.add_argument("--seed-archive-only", action="store_true", help="Only seed download_archive.txt from existing files")
-    parser.add_argument("--backfill-info", type=int, default=0, help="Backfill .info.json for up to N existing videos")
+    add_service_cli_args(parser)
     args = parser.parse_args()
 
-    if args.seed_archive_only:
-        added = seed_download_archive()
-        print(f"Seeded {added} entries into {ARCHIVE_FILE}")
-        return
-
-    if args.backfill_info > 0:
-        cnt = backfill_missing_info_json(limit=args.backfill_info)
-        print(f"Backfilled {cnt} .info.json files")
-
+    services = parse_service_config_or_error(parser, args)
     stats = run_sync_cycle(
+        services=services,
         db_path=Path(args.db),
-        playlist_end=args.lookback,
-        skip_download=args.index_only,
     )
     print(f"[sync] Cycle complete: {stats}", flush=True)
 
