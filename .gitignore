@@ -1,0 +1,25 @@
+# Raw media downloads & yt-dlp archive
+/vids/
+
+# Extracted ASR, keyframe JPEGs, and VLM caches
+/.cache/
+
+# SQLite databases, WAL/SHM journals, and runtime locks
+*.db
+*.db-wal
+*.db-shm
+.omo_sync.lock
+
+# Secrets / credentials / local env
+.env
+.env.*
+*.token
+*token.txt
+.bot_token*
+*discord*token*
+
+# Python bytecode & environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/

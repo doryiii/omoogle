@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""
+Standalone minimal-permission Discord bot for @omoimei semantic video search (OmniEVIE-4B).
+
+Permissions & Security:
+  - Uses ONLY slash commands (`/omo`) via `discord.app_commands`.
+  - Zero gateway intents (`discord.Intents.none()`) and `permissions=0`.
+  - Suppresses all Discord mentions (`AllowedMentions.none()`), neutralizes markdown/masked-link/
+    bidi/URL injection in echoed text, validates emitted YouTube URLs against a strict regex,
+    throttles concurrent searches with a semaphore + per-user cooldown, and enforces Discord's
+    2000-character reply limit.
+  - Runs a fixed 12-hour background sync loop on a dedicated 1-worker executor so sync work
+    never starves interactive `/omo` slash-command threads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import concurrent.futures
+import os
+import re
+from pathlib import Path
+from typing import Literal
+
+import discord
+from discord import app_commands
+
+from omo_index import OmoHybridSearchEngine
+from sync_channel import DEFAULT_PROD_DB, run_sync_cycle
+
+SYNC_INTERVAL_HOURS = 12.0
+SYNC_INTERVAL_SECONDS = SYNC_INTERVAL_HOURS * 3600.0
+FIXED_RESULTS_COUNT = 4
+DISCORD_MAX_CHARS = 1950
+MAX_CONCURRENT_SEARCHES = 4
+SEARCH_TIMEOUT_SECONDS = 15.0
+NO_MENTIONS = discord.AllowedMentions.none()
+
+SAFE_YT_URL_RE = re.compile(r"^https://youtu\.be/[A-Za-z0-9_-]{11}(?:\?t=[0-9]{1,6})?$")
+CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
+URL_SCHEME_DEFANG_RE = re.compile(r"(?i)\b(https?|steam|discord)://")
+INVITE_DEFANG_RE = re.compile(r"(?i)\b(discord\.gg|discordapp\.com/invite)/")
+UNESCAPED_BRACKET_RE = re.compile(r"(?<!\\)([\[\]])")
+
+SCOPE_TO_KINDS: dict[str, set[str] | None] = {
+    "all": None,
+    "shorts": {"short"},
+    "videos": {"video"},
+    "streams": {"stream"},
+}
+
+
+def _safe_inline_text(raw: str, max_len: int = 160) -> str:
+    """
+    Strips control/bidi/line-break chars, escapes Discord markdown (including nested
+    masked-link brackets without double-escaping or mangling normal title parentheses),
+    and defangs embedded URLs/invites so echoed text never spoofs links or auto-embeds.
+    """
+    cleaned = CONTROL_AND_BIDI_RE.sub(" ", str(raw or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    escaped = discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned), ignore_links=False)
+    escaped = UNESCAPED_BRACKET_RE.sub(r"\\\1", escaped).replace("<", "‹").replace(">", "›")
+    escaped = URL_SCHEME_DEFANG_RE.sub(lambda m: f"{m.group(1)}://\u200b", escaped)
+    escaped = INVITE_DEFANG_RE.sub(lambda m: f"{m.group(1)}/\u200b", escaped)
+    return escaped
+
+
+def _safe_link_label(raw: str, max_len: int = 125) -> str:
+    """
+    Sanitizes text destined to sit inside a Discord masked link `[**label**](url)`.
+    Converts ASCII `[` / `]` to fullwidth `［` / `］` so stream titles containing
+    `[tag]` render cleanly without breaking Discord's link parser or exposing `\\[`.
+    """
+    cleaned = CONTROL_AND_BIDI_RE.sub(" ", str(raw or ""))
+    cleaned = cleaned.replace("[", "［").replace("]", "］").replace("<", "‹").replace(">", "›")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    escaped = discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned), ignore_links=False)
+    escaped = URL_SCHEME_DEFANG_RE.sub(lambda m: f"{m.group(1)}://\u200b", escaped)
+    escaped = INVITE_DEFANG_RE.sub(lambda m: f"{m.group(1)}/\u200b", escaped)
+    return escaped
+
+
+def _format_hit_line(hit: dict, suppress_embed: bool) -> str:
+    """
+    Formats a single hit as:
+      [**<title>**](<link>) (<date> <video/stream/short>) @ `<time>` *(cosine <similarity>)*
+    Discord unfurls `[**title**](url)` for the #1 hit, while `[**title**](<url>)`
+    suppresses extra embeds for the 'See also' items.
+    """
+    title = _safe_link_label(hit.get("title") or "Untitled", max_len=125)
+    date = _safe_inline_text(hit.get("upload_date") or "", max_len=20)
+    kind = hit.get("kind") if hit.get("kind") in ("video", "stream", "short") else "video"
+    meta_paren = f"({date} {kind})" if date else f"({kind})"
+
+    ts_raw = re.sub(r"[^0-9:]", "", str(hit.get("timestamp_str") or "")) or "00:00"
+    ts_part = f" @ `{ts_raw}`"
+
+    url = hit["url"]
+    url_target = f"<{url}>" if suppress_embed else url
+    linked_title = f"[**{title}**]({url_target})"
+
+    sim = float(hit.get("similarity") or 0.0)
+    if sim <= 0.0:
+        sim = float(hit.get("dense_score") or hit.get("hybrid_score") or 0.0)
+    score_part = f"*(cosine {sim:.3f})*"
+
+    return f"{linked_title} {meta_paren}{ts_part} {score_part}"
+
+
+def format_discord_search_reply(query: str, hits: list[dict], scope: str = "all") -> str:
+    """
+    Formats search hits cleanly for Discord:
+      - #1 result uses `[**title**](url)` so Discord unfurls one inline YouTube player.
+      - Remaining results appear under `-# See also` as a bulleted list with
+        `[**title**](<url>)` so extra embeds are suppressed.
+    """
+    safe_q = _safe_inline_text(query, max_len=120)
+    valid_hits = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
+
+    if not valid_hits:
+        scope_note = f" (filter: {scope})" if scope != "all" else ""
+        return f"No matching @omoimei clips found for {safe_q}{scope_note}."
+
+    lines: list[str] = [_format_hit_line(valid_hits[0], suppress_embed=False)]
+
+    if len(valid_hits) > 1:
+        lines.append("")
+        lines.append("-# See also")
+        for h in valid_hits[1:]:
+            bullet = f"- {_format_hit_line(h, suppress_embed=True)}"
+            if sum(len(x) + 1 for x in lines) + len(bullet) > DISCORD_MAX_CHARS:
+                break
+            lines.append(bullet)
+
+    return "\n".join(lines)[:DISCORD_MAX_CHARS]
+
+
+class OmoSearchBot(discord.Client):
+    def __init__(self, engine: OmoHybridSearchEngine):
+        super().__init__(intents=discord.Intents.none(), allowed_mentions=NO_MENTIONS)
+        self.tree = app_commands.CommandTree(self)
+        self.engine = engine
+        self.search_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
+        self._sync_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="omo-sync")
+        self._sync_task: asyncio.Task | None = None
+        self._sync_lock = asyncio.Lock()
+
+    async def setup_hook(self) -> None:
+        try:
+            await self.tree.sync()
+            print("[omo-bot] Synced global /omo slash command", flush=True)
+        except discord.HTTPException as e:
+            print(f"[omo-bot] WARNING: slash command sync failed ({e}); existing global commands remain active", flush=True)
+
+        if self.application_id:
+            invite_url = (
+                f"https://discord.com/oauth2/authorize?client_id={self.application_id}"
+                f"&permissions=0&scope=bot%20applications.commands"
+            )
+            print(f"[omo-bot] Minimal-permission OAuth2 Invite URL:\n  {invite_url}", flush=True)
+
+        self._sync_task = asyncio.create_task(self._periodic_sync_loop())
+
+    async def close(self) -> None:
+        if self._sync_task is not None:
+            self._sync_task.cancel()
+            try:
+                await self._sync_task
+            except asyncio.CancelledError:
+                pass
+        self._sync_executor.shutdown(wait=False, cancel_futures=True)
+        self.engine.evie_client.close()
+        await super().close()
+
+    async def _periodic_sync_loop(self) -> None:
+        await self.wait_until_ready()
+        loop = asyncio.get_running_loop()
+        while not self.is_closed():
+            await asyncio.sleep(SYNC_INTERVAL_SECONDS)
+            async with self._sync_lock:
+                try:
+                    print("[omo-bot] Starting scheduled 12h @omoimei video sync...", flush=True)
+                    stats = await loop.run_in_executor(
+                        self._sync_executor,
+                        lambda: run_sync_cycle(db_path=self.engine.db_path, blocking_lock=False),
+                    )
+                    print(f"[omo-bot] 12h sync complete: {stats}", flush=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    print(f"[omo-bot] 12h sync error: {type(e).__name__}: {e}", flush=True)
+                finally:
+                    try:
+                        await asyncio.to_thread(self.engine.reload_if_changed)
+                    except Exception as e:
+                        print(f"[omo-bot] Reload error: {e}", flush=True)
+
+
+def build_bot(db_path: Path) -> OmoSearchBot:
+    engine = OmoHybridSearchEngine(db_path=db_path)
+    bot = OmoSearchBot(engine=engine)
+
+    @bot.tree.command(name="omo", description="Search @omoimei videos")
+    @app_commands.describe(
+        query="What to search for",
+        filter="Filter by video type (default: all)",
+    )
+    @app_commands.checks.cooldown(4, 10.0, key=lambda i: i.user.id)
+    async def omo_cmd(
+        interaction: discord.Interaction,
+        query: str,
+        filter: Literal["all", "shorts", "videos", "streams"] = "all",
+    ) -> None:
+        trimmed_q = (query or "").strip()
+        if not trimmed_q:
+            try:
+                await interaction.response.send_message(
+                    "Please enter a non-empty search query.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+            except discord.HTTPException:
+                pass
+            return
+
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException:
+            return
+
+        hits: list[dict] = []
+        search_failed = False
+        try:
+            allowed_kinds = SCOPE_TO_KINDS.get(filter)
+
+            async def _run_bounded():
+                async with bot.search_semaphore:
+                    return await asyncio.to_thread(
+                        bot.engine.search,
+                        trimmed_q,
+                        n=FIXED_RESULTS_COUNT,
+                        allowed_kinds=allowed_kinds,
+                        max_per_video=1,
+                    )
+
+            hits = await asyncio.wait_for(_run_bounded(), timeout=SEARCH_TIMEOUT_SECONDS)
+            msg = format_discord_search_reply(trimmed_q, hits, scope=filter)
+        except Exception as e:
+            search_failed = True
+            print(f"[omo-bot] /omo query error ({type(e).__name__}): {e}", flush=True)
+            msg = "Search backend is temporarily unavailable. Please try again in a moment."
+
+        try:
+            await interaction.followup.send(
+                msg,
+                allowed_mentions=NO_MENTIONS,
+                suppress_embeds=(search_failed or len(hits) == 0),
+            )
+        except discord.HTTPException as e:
+            print(f"[omo-bot] followup.send failed: {e}", flush=True)
+
+    @bot.tree.error
+    async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+        if isinstance(error, app_commands.CommandOnCooldown):
+            try:
+                msg = f"Slow down — try again in {error.retry_after:.1f}s."
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
+                else:
+                    await interaction.followup.send(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
+            except discord.HTTPException:
+                pass
+            return
+        print(f"[omo-bot] AppCommandError: {type(error).__name__}: {error}", flush=True)
+
+    return bot
+
+
+def _load_bot_token(token_file: str) -> str:
+    if token_file:
+        return Path(token_file).read_text(encoding="utf-8").strip()
+    return os.environ.get("OMO_DISCORD_TOKEN", "").strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Standalone /omo Discord slash-command bot (OmniEVIE-4B, 12h sync).")
+    parser.add_argument(
+        "--token-file",
+        default="",
+        help="Path to file containing Discord bot token (or set OMO_DISCORD_TOKEN env var)",
+    )
+    parser.add_argument("--db", default=str(DEFAULT_PROD_DB), help="Path to SQLite search DB")
+    parser.add_argument("--cli-query", default="", help="Run a one-shot CLI test query and print the exact Discord reply")
+    parser.add_argument("--cli-filter", default="all", choices=list(SCOPE_TO_KINDS.keys()))
+    args = parser.parse_args()
+
+    db_p = Path(args.db)
+    if args.cli_query:
+        engine = OmoHybridSearchEngine(db_path=db_p)
+        try:
+            hits = engine.search(
+                args.cli_query,
+                n=FIXED_RESULTS_COUNT,
+                allowed_kinds=SCOPE_TO_KINDS[args.cli_filter],
+                max_per_video=1,
+            )
+            print(format_discord_search_reply(args.cli_query, hits, scope=args.cli_filter))
+        finally:
+            engine.evie_client.close()
+        return
+
+    token = _load_bot_token(args.token_file)
+    if not token:
+        raise SystemExit(
+            "Error: Discord bot token required. Set OMO_DISCORD_TOKEN env var or pass --token-file /path/to/token."
+        )
+
+    bot = build_bot(db_path=db_p)
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    main()
