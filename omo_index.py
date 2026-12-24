@@ -111,11 +111,14 @@ LATIN_FOLD_MAP = str.maketrans({
 })
 
 
+def _strip_combining_marks(token: str) -> str:
+  nfkd = unicodedata.normalize("NFKD", token)
+  return "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+
+
 def fold_diacritics(token: str) -> str:
   """Folds accented Latin words ('Blåhaj' -> 'blahaj', 'Pokémon' -> 'pokemon')."""
-  mapped = token.translate(LATIN_FOLD_MAP)
-  nfkd = unicodedata.normalize("NFKD", mapped)
-  return "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+  return _strip_combining_marks(token.translate(LATIN_FOLD_MAP))
 
 
 def extract_query_tokens(query_str: str, max_tokens: int = 24) -> list[str]:
@@ -290,6 +293,9 @@ def upsert_video_and_segments(
     Atomically stores video metadata, segments, and FTS5 rows, invalidating old
     evie_records for updated segments and pruning orphaned trailing segments.
     """
+  if len(segments) != len(vlm_analyses):
+    raise ValueError(
+        f"segments/vlm_analyses length mismatch ({len(segments)} vs {len(vlm_analyses)})")
   cur = conn.cursor()
   now_ts = int(time.time())
   hashtags_str = " ".join(meta.hashtags)
@@ -329,7 +335,7 @@ def upsert_video_and_segments(
 
   seg_ids: list[int] = []
   fts_rows: list[tuple[int, str, str, str, str, str]] = []
-  for seg, vlm in zip(segments, vlm_analyses):
+  for seg, vlm in zip(segments, vlm_analyses, strict=True):
     sq = vlm.get("search_queries") or []
     sq_str = "; ".join(sq) if isinstance(sq, list) else str(sq)
     kfs_compact = []
@@ -665,8 +671,11 @@ def embed_pending_segments(
         log.info("Embedded %d segments (%d/%d, %.2f seg/s)", embedded, idx, len(segs), rate)
 
     if video_id is None:
-      fts_cnt = cur.execute("SELECT count(*) FROM segments_fts_porter").fetchone()[0]
-      if force or embedded > 0 or fts_cnt != len(segs):
+      expected_fts = cur.execute(
+          "SELECT count(*) FROM segments s JOIN videos v ON v.video_id = s.video_id").fetchone()[0]
+      porter_cnt = cur.execute("SELECT count(*) FROM segments_fts_porter").fetchone()[0]
+      trigram_cnt = cur.execute("SELECT count(*) FROM segments_fts_trigram").fetchone()[0]
+      if porter_cnt != expected_fts or trigram_cnt != expected_fts:
         rebuild_omo_fts(conn)
     return {
         "model": "omnievie",
@@ -1041,28 +1050,33 @@ class OmoHybridSearchEngine:
       segments_snap: dict[int, dict],
       videos_snap: dict[str, dict],
       allowed_seg_ids: Optional[set[int]] = None,
-      exclude_vlm: bool = False,
   ) -> tuple[dict[int, float], dict[int, float], list[str]]:
     raw_tokens = extract_query_tokens(query_str, max_tokens=24)
     sig_tokens = [t for t in raw_tokens if t.lower() not in STOPWORDS and len(t) >= 2]
     if not sig_tokens:
       sig_tokens = [t for t in raw_tokens if len(t) >= 2]
 
+    # SQLite unicode61 already strips NFKD combining marks ('Blåhaj' == 'Blahaj'),
+    # so deduplicate NFKD-equivalent tokens to prevent 2x BM25 double-counting while
+    # keeping distinct LATIN_FOLD_MAP expansions ('Søren' + 'Soren', 'Straße' + 'Strasse').
+    porter_tokens: list[str] = []
+    seen_u61: set[str] = set()
+    for t in sig_tokens:
+      u61_key = _strip_combining_marks(t).lower()
+      if u61_key not in seen_u61:
+        seen_u61.add(u61_key)
+        porter_tokens.append(t)
+
     cjk_runs = CJK_RUN_RE.findall(query_str)
 
     porter_scores: dict[int, float] = {}
     trigram_scores: dict[int, float] = {}
     unmatched_tokens: list[str] = []
-    vlm_w1 = 0.0 if exclude_vlm else 3.0
-    vlm_w2 = 0.0 if exclude_vlm else 2.4
-    tri_w1 = 0.0 if exclude_vlm else 2.6
-    tri_w2 = 0.0 if exclude_vlm else 2.0
+    subset_filter = allowed_seg_ids is not None and len(allowed_seg_ids) < len(segments_snap)
 
     # Scale FTS fetch limit up when filtering to a small subset so long VODs don't starve it
-    porter_limit = 500 if (allowed_seg_ids is not None and
-                           len(allowed_seg_ids) < len(segments_snap)) else 180
-    trigram_limit = 400 if (allowed_seg_ids is not None and
-                            len(allowed_seg_ids) < len(segments_snap)) else 140
+    porter_limit = 500 if subset_filter else 180
+    trigram_limit = 400 if subset_filter else 140
 
     def _fts_quote(tok: str) -> str:
       return '"' + tok.replace('"', '""') + '"'
@@ -1071,14 +1085,10 @@ class OmoHybridSearchEngine:
     cur = conn.cursor()
     try:
       cur.execute("BEGIN")
-      if sig_tokens:
-        quoted = [_fts_quote(t) for t in sig_tokens]
-        if exclude_vlm:
-          or_expr = "{title hashtags_chapter transcript} : (" + " OR ".join(quoted) + ")"
-        else:
-          or_expr = " OR ".join(quoted)
+      if porter_tokens:
+        or_expr = " OR ".join(_fts_quote(t) for t in porter_tokens)
         cur.execute(
-            f"SELECT seg_id, -bm25(segments_fts_porter, 0.0, 4.2, 2.5, 2.6, {vlm_w1}, {vlm_w2}) "
+            f"SELECT seg_id, -bm25(segments_fts_porter, 0.0, 4.2, 2.5, 2.6, 3.0, 2.4) "
             f"AS sc FROM segments_fts_porter WHERE segments_fts_porter MATCH ? "
             f"ORDER BY sc DESC LIMIT {porter_limit}",
             (or_expr,),
@@ -1090,19 +1100,24 @@ class OmoHybridSearchEngine:
 
         # Group original + folded forms so 'Blåhaj' isn't flagged OOV if 'blahaj' matched
         checked_roots: set[str] = set()
-        for t in sig_tokens:
+        for t in porter_tokens:
           root = fold_diacritics(t).lower()
           if len(root) >= 5 and root not in checked_roots:
             checked_roots.add(root)
             q_variants = {_fts_quote(t), _fts_quote(root)}
             probe_expr = " OR ".join(sorted(q_variants))
-            if exclude_vlm:
-              probe_expr = f"{{title hashtags_chapter transcript}} : ({probe_expr})"
-            cnt = cur.execute(
-                "SELECT count(*) FROM segments_fts_porter WHERE segments_fts_porter MATCH ?",
-                (probe_expr,),
-            ).fetchone()[0]
-            if cnt == 0:
+            if subset_filter and allowed_seg_ids is not None:
+              rows = cur.execute(
+                  "SELECT seg_id FROM segments_fts_porter WHERE segments_fts_porter MATCH ?",
+                  (probe_expr,),
+              ).fetchall()
+              has_match = any(int(r[0]) in allowed_seg_ids for r in rows)
+            else:
+              has_match = (cur.execute(
+                  "SELECT 1 FROM segments_fts_porter WHERE segments_fts_porter MATCH ? LIMIT 1",
+                  (probe_expr,),
+              ).fetchone() is not None)
+            if not has_match:
               unmatched_tokens.append(root)
 
       unique_folded_roots = list(
@@ -1123,12 +1138,9 @@ class OmoHybridSearchEngine:
 
       if grams:
         unique_grams = list(dict.fromkeys(grams))[:64]
-        if exclude_vlm:
-          tri_expr = "{title hashtags_chapter transcript} : (" + " OR ".join(unique_grams) + ")"
-        else:
-          tri_expr = " OR ".join(unique_grams)
+        tri_expr = " OR ".join(unique_grams)
         cur.execute(
-            f"SELECT seg_id, -bm25(segments_fts_trigram, 0.0, 3.5, 2.0, 2.2, {tri_w1}, {tri_w2}) "
+            f"SELECT seg_id, -bm25(segments_fts_trigram, 0.0, 3.5, 2.0, 2.2, 2.6, 2.0) "
             f"AS sc FROM segments_fts_trigram WHERE segments_fts_trigram MATCH ? "
             f"ORDER BY sc DESC LIMIT {trigram_limit}",
             (tri_expr,),
@@ -1151,14 +1163,11 @@ class OmoHybridSearchEngine:
                 v_doc.get("hashtags", ""),
                 s_doc.get("chapter", ""),
                 s_doc.get("transcript", ""),
+                s_doc.get("on_screen_text", ""),
+                s_doc.get("visual_props", ""),
+                s_doc.get("topic_summary", ""),
+                s_doc.get("search_queries", ""),
             ]
-            if not exclude_vlm:
-              parts.extend([
-                  s_doc.get("on_screen_text", ""),
-                  s_doc.get("visual_props", ""),
-                  s_doc.get("topic_summary", ""),
-                  s_doc.get("search_queries", ""),
-              ])
             words = {
                 fold_diacritics(w).lower() for w in UNICODE_WORD_RE.findall(" ".join(
                     str(x or "") for x in parts)) if len(w) >= 4
@@ -1193,9 +1202,8 @@ class OmoHybridSearchEngine:
       evie_fields: list[str],
       evie_is_video: np.ndarray,
       q_parsed: dict[str, dict],
-      modality_filter: Optional[str] = None,
   ) -> tuple[np.ndarray, np.ndarray, dict[int, str]]:
-    """Vectorized noise-floor MaxSim across immutable snapshot buffers."""
+    """Vectorized noise-floor MaxSim calibrated across the full corpus snapshot."""
     max1 = np.full(num_segs, -1e9, dtype=np.float32)
     max2 = np.full(num_segs, -1e9, dtype=np.float32)
     best_raw_cos = np.zeros(num_segs, dtype=np.float32)
@@ -1205,20 +1213,11 @@ class OmoHybridSearchEngine:
     if n_rec == 0:
       return max1, best_raw_cos, best_field
 
-    rec_allowed = valid_seg_mask[evie_seg_pos].copy()
-    if modality_filter == "no_vlm":
-      vlm_mask = np.array([f != "vlm_context" for f in evie_fields], dtype=bool)
-      rec_allowed &= vlm_mask
-
     rec_scores = np.full(n_rec, -1e9, dtype=np.float32)
     rec_raw_cos = np.zeros(n_rec, dtype=np.float32)
 
     for is_v_flag, q_key in ((True, "video"), (False, "text")):
-      if modality_filter == "visual_only" and not is_v_flag:
-        continue
-      if modality_filter == "text_only" and is_v_flag:
-        continue
-      idxs = np.where((evie_is_video == is_v_flag) & rec_allowed)[0]
+      idxs = np.where(evie_is_video == is_v_flag)[0]
       if idxs.size == 0:
         continue
       u = q_parsed[q_key]["vectors"]
@@ -1236,7 +1235,7 @@ class OmoHybridSearchEngine:
         sim = np.where(val_mask[:, None, :], sim, -1e9)
         best = np.max(sim, axis=2)
         best = np.where(best > -1e8, best, 0.0)
-        cos_group[st:st + chunk] = (best @ w) / w_sum
+        cos_group[st:st + chunk] = np.clip((best @ w) / w_sum, 0.0, 1.0)
         boosted = best + NOISE_BETA * np.maximum(0.0, best - NOISE_THETA)
         raw_group[st:st + chunk] = (boosted @ w) / w_sum
 
@@ -1265,9 +1264,10 @@ class OmoHybridSearchEngine:
           1.0,
       )
 
+    allowed_mask = valid_seg_mask.tolist()
     for sc, rcos, s_pos, fld in zip(rec_scores.tolist(), rec_raw_cos.tolist(),
                                     evie_seg_pos.tolist(), evie_fields):
-      if sc <= -1e8:
+      if sc <= -1e8 or not allowed_mask[s_pos]:
         continue
       if sc > max1[s_pos]:
         max2[s_pos] = max1[s_pos]
@@ -1277,7 +1277,7 @@ class OmoHybridSearchEngine:
       elif sc > max2[s_pos]:
         max2[s_pos] = sc
 
-    combined = np.where(max2 > -1e8, max1 + 0.14 * max2, max1)
+    combined = np.where(max2 > 0.0, max1 + 0.14 * max2, max1)
     return combined, best_raw_cos, best_field
 
   def search(
@@ -1286,11 +1286,9 @@ class OmoHybridSearchEngine:
       n: int = 5,
       allowed_kinds: Optional[set[str]] = None,
       use_fts: bool = True,
-      modality_filter: Optional[str] = None,
       dedup_window_s: float = 45.0,
       max_per_video: int = 2,
       min_similarity: float = DEFAULT_MIN_SIMILARITY,
-      precomputed_query=None,
   ) -> list[dict]:
     if n <= 0:
       return []
@@ -1338,12 +1336,9 @@ class OmoHybridSearchEngine:
 
     if len(evie_fields) > 0:
       try:
-        if precomputed_query is not None:
-          q_parsed = precomputed_query
-        else:
-          q_parsed = self.evie_client.encode_query(query_str)
+        q_parsed = self.evie_client.encode_query(query_str)
       except Exception as e:
-        if not use_fts or modality_filter == "visual_only":
+        if not use_fts:
           raise
         log.warning("OmniEVIE unavailable (%s); falling back to FTS5", e)
 
@@ -1357,7 +1352,6 @@ class OmoHybridSearchEngine:
           evie_fields=evie_fields,
           evie_is_video=evie_is_video,
           q_parsed=q_parsed,
-          modality_filter=modality_filter,
       )
       scored_pos = valid_pos[seg_scores[valid_pos] > -1e8]
       order = scored_pos[np.argsort(-seg_scores[scored_pos])]
@@ -1368,13 +1362,14 @@ class OmoHybridSearchEngine:
         sid_to_similarity[sid] = float(seg_raw_cos[p])
         final_scores[sid] = (1.0 / (rrf_k + rk)) + 0.022 * dsc
 
-    if use_fts and modality_filter != "visual_only":
+    porter_sc: dict[int, float] = {}
+    trigram_sc: dict[int, float] = {}
+    if use_fts:
       porter_sc, trigram_sc, unmatched_tokens = self._fts_scores(
           query_str,
           segments_snap=segments,
           videos_snap=videos,
           allowed_seg_ids=allowed_sids,
-          exclude_vlm=(modality_filter == "no_vlm"),
       )
       lexical_only = not final_scores
       if porter_sc:
@@ -1388,7 +1383,7 @@ class OmoHybridSearchEngine:
           for rk, (sid, sc) in enumerate(p_sorted[:100], start=1):
             if sc <= 0:
               continue
-            if sid in final_scores or (lexical_only and sid in allowed_sids):
+            if sid in final_scores or (sid in allowed_sids and sid not in sid_to_dense):
               rel = (sc / max_p)**1.5
               final_scores[sid] = final_scores.get(sid,
                                                    0.0) + (p_weight * p_gate * rel) / (rrf_k + rk)
@@ -1403,7 +1398,7 @@ class OmoHybridSearchEngine:
           for rk, (sid, sc) in enumerate(t_sorted[:80], start=1):
             if sc <= 0:
               continue
-            if sid in final_scores or (lexical_only and sid in allowed_sids):
+            if sid in final_scores or (sid in allowed_sids and sid not in sid_to_dense):
               rel = (sc / max_t)**1.5
               final_scores[sid] = final_scores.get(sid,
                                                    0.0) + (t_weight * t_gate * rel) / (rrf_k + rk)
@@ -1418,7 +1413,10 @@ class OmoHybridSearchEngine:
 
     for sid in ranked_sids:
       if results and q_parsed is not None and min_similarity > 0.0:
-        if sid_to_similarity.get(sid, 0.0) < min_similarity:
+        if sid in sid_to_dense:
+          if sid_to_similarity.get(sid, 0.0) < min_similarity:
+            continue
+        elif porter_sc.get(sid, 0.0) < 10.0 and trigram_sc.get(sid, 0.0) < 18.0:
           continue
       seg = segments[sid]
       vid_id = seg["video_id"]

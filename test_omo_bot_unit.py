@@ -1070,6 +1070,168 @@ class TestOmoMediaAndBot(unittest.TestCase):
       self.assertNotIn("chat_template_kwargs", calls[1])
       self.assertEqual(res["on_screen_text"], "T480")
 
+  def test_fts_diacritic_no_double_count_unembedded_recall_and_full_corpus_calibration(self):
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+      tmp_db = Path(tf.name)
+    try:
+      conn = sqlite3.connect(str(tmp_db))
+      ensure_omo_schema(conn)
+      # Insert 4 background videos + 1 target short (visual hit) + 1 unembedded exact-title short
+      for idx, vid in enumerate(["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"]):
+        m = VideoMeta(
+            video_id=vid,
+            path=Path(f"/tmp/{vid}.webm"),
+            upload_date="2026-01-01",
+            raw_title=f"Background Video {idx} Søren",
+            clean_title=f"Background Video {idx} Soren",
+            hashtags=[],
+            kind="video",
+            duration_s=60.0,
+        )
+        sids = upsert_video_and_segments(
+            conn,
+            m,
+            [{
+                "seg_idx": 0,
+                "start_s": 0.0,
+                "end_s": 60.0,
+                "transcript": "Blahaj background",
+                "words": [],
+                "keyframes": []
+            }],
+            [{
+                "on_screen_text": "",
+                "visual_props": "",
+                "topic_summary": "bg",
+                "search_queries": []
+            }],
+        )
+        vec = np.zeros(64, dtype=np.int8)
+        vec[0] = 45
+        vec[1] = 80
+        conn.execute(
+            "INSERT INTO evie_records (seg_id, field, modality, k, codes_i8) "
+            "VALUES (?, 'spoken', 'text', 1, ?)",
+            (sids[0], vec.tobytes()),
+        )
+        vvec = np.zeros(64, dtype=np.int8)
+        vvec[0] = 25
+        conn.execute(
+            "INSERT INTO evie_records (seg_id, field, modality, k, codes_i8) "
+            "VALUES (?, 'visual_clip', 'video', 1, ?)",
+            (sids[0], vvec.tobytes()),
+        )
+
+      short_vis = VideoMeta(
+          video_id="1WRCpjCdih4",
+          path=Path("/tmp/short.webm"),
+          upload_date="2026-02-01",
+          raw_title="Visual Blahaj Short",
+          clean_title="Visual Blahaj Short",
+          hashtags=[],
+          kind="short",
+          duration_s=30.0,
+      )
+      vis_sids = upsert_video_and_segments(
+          conn,
+          short_vis,
+          [{
+              "seg_idx": 0,
+              "start_s": 0.0,
+              "end_s": 30.0,
+              "transcript": "check this out",
+              "words": [],
+              "keyframes": []
+          }],
+          [{
+              "on_screen_text": "",
+              "visual_props": "",
+              "topic_summary": "clip",
+              "search_queries": []
+          }],
+      )
+      strong_v = np.zeros(64, dtype=np.int8)
+      strong_v[0] = 115
+      conn.execute(
+          "INSERT INTO evie_records (seg_id, field, modality, k, codes_i8) "
+          "VALUES (?, 'visual_clip', 'video', 1, ?)",
+          (vis_sids[0], strong_v.tobytes()),
+      )
+
+      # Unembedded short (0 evie_records) with unique title keyword 'MacBookNeoUnique'
+      short_unemb = VideoMeta(
+          video_id="vtPOAjYtm0w",
+          path=Path("/tmp/unemb.webm"),
+          upload_date="2026-03-01",
+          raw_title="MacBookNeoUnique Review",
+          clean_title="MacBookNeoUnique Review",
+          hashtags=[],
+          kind="short",
+          duration_s=30.0,
+      )
+      upsert_video_and_segments(
+          conn,
+          short_unemb,
+          [{
+              "seg_idx": 0,
+              "start_s": 0.0,
+              "end_s": 30.0,
+              "transcript": "MacBookNeoUnique",
+              "words": [],
+              "keyframes": []
+          }],
+          [{
+              "on_screen_text": "",
+              "visual_props": "",
+              "topic_summary": "",
+              "search_queries": []
+          }],
+      )
+      conn.commit()
+      conn.close()
+
+      eng = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
+      try:
+        # 1. Accented 'Blåhaj' must not double-count BM25 vs 'Blahaj'; 'Søren' matches 'Soren'
+        p_acc, _, _ = eng._fts_scores("Linux Blåhaj", eng.segments, eng.videos)
+        p_pln, _, _ = eng._fts_scores("Linux Blahaj", eng.segments, eng.videos)
+        self.assertEqual(set(p_acc.keys()), set(p_pln.keys()))
+        for sid_k in p_acc:
+          self.assertAlmostEqual(p_acc[sid_k], p_pln[sid_k], places=5)
+        p_nordic, _, _ = eng._fts_scores("Søren", eng.segments, eng.videos)
+        self.assertGreaterEqual(len(p_nordic), 4)
+
+        # 2. Full-corpus calibration keeps visual short cosine identical under filter=shorts vs all
+        q_vec = np.zeros((1, 64), dtype=np.float32)
+        q_vec[0, 0] = 1.0
+        fake_q = {
+            "video": {
+                "vectors": q_vec,
+                "weights": np.ones(1, dtype=np.float32),
+                "content_mask": np.array([True]),
+            },
+            "text": {
+                "vectors": q_vec,
+                "weights": np.ones(1, dtype=np.float32),
+                "content_mask": np.array([True]),
+            },
+        }
+        with patch.object(eng.evie_client, "encode_query", return_value=fake_q):
+          hits_all = eng.search("shark", n=4, allowed_kinds=None)
+          hits_shorts = eng.search("shark", n=4, allowed_kinds={"short"})
+          self.assertEqual(hits_all[0]["video_id"], "1WRCpjCdih4")
+          self.assertEqual(hits_shorts[0]["video_id"], "1WRCpjCdih4")
+          self.assertAlmostEqual(hits_all[0]["similarity"], hits_shorts[0]["similarity"], places=4)
+
+          # 3. Unembedded segment is still discoverable via FTS5 while dense search is active
+          hits_unemb = eng.search("MacBookNeoUnique", n=4)
+          self.assertIn("vtPOAjYtm0w", [h["video_id"] for h in hits_unemb])
+      finally:
+        eng.evie_client.close()
+    finally:
+      for ext in ("", "-wal", "-shm"):
+        Path(str(tmp_db) + ext).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
   unittest.main()
