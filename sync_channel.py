@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Optional
 
 import discord.utils
 
@@ -165,6 +166,10 @@ def seed_download_archive(
   return added
 
 
+def _is_default_prod_db(db_path: Path | None) -> bool:
+  return db_path is not None and db_path.resolve() == DEFAULT_PROD_DB.resolve()
+
+
 def download_new_channel_videos(
     vids_root: Path = VIDS_ROOT,
     archive_file: Path = ARCHIVE_FILE,
@@ -173,7 +178,8 @@ def download_new_channel_videos(
     rate_limit: str = "8M",
 ) -> dict[str, int]:
   """Checks /shorts, /videos, and /streams for any uploads not yet in download_archive.txt."""
-  seeded = seed_download_archive(vids_root, archive_file, db_path=db_path)
+  seed_db = db_path if (archive_file != ARCHIVE_FILE or _is_default_prod_db(db_path)) else None
+  seeded = seed_download_archive(vids_root, archive_file, db_path=seed_db)
   if seeded:
     log.info("Seeded %d videos into %s", seeded, archive_file)
 
@@ -220,12 +226,20 @@ def download_new_channel_videos(
       log.warning("yt-dlp timed out on %s", tab_name)
       rc_by_tab[tab_name] = -1
 
-  seed_download_archive(vids_root, archive_file, db_path=db_path)
+  seed_download_archive(vids_root, archive_file, db_path=seed_db)
   return rc_by_tab
 
 
-def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD_DB) -> dict:
+def index_unindexed_videos(
+    services: ServiceConfig,
+    db_path: Path = DEFAULT_PROD_DB,
+    vids_root: Path = VIDS_ROOT,
+    delete_indexed_media: Optional[bool] = None,
+) -> dict:
   """Ingests completed videos on disk not yet in db_path, embeds them, and removes raw media."""
+  allow_cleanup = (_is_default_prod_db(db_path)
+                   if delete_indexed_media is None else bool(delete_indexed_media))
+  archive_target = vids_root / "download_archive.txt"
   conn = sqlite3.connect(str(db_path), timeout=30.0)
   t0 = time.time()
   new_segs = 0
@@ -237,7 +251,7 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
     ensure_omo_schema(conn)
     indexed_vids = {r[0] for r in conn.execute("SELECT video_id FROM videos").fetchall()}
     conn.commit()
-    all_vids = discover_videos()
+    all_vids = discover_videos(vids_root)
     new_vids = [v for v in all_vids if v.video_id not in indexed_vids]
 
     if new_vids:
@@ -272,9 +286,9 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
           new_segs += len(sids)
           embedded_segs += v_emb["embedded"]
           ingested_vids += 1
-          if v_emb["failed"] == 0 and is_video_fully_indexed(conn, meta.video_id):
-            seed_download_archive(db_path=db_path)
-            if _remove_video_media_files(meta.path):
+          if allow_cleanup and v_emb["failed"] == 0 and is_video_fully_indexed(conn, meta.video_id):
+            seed_download_archive(vids_root, archive_target, db_path=db_path)
+            if _remove_video_media_files(meta.path, vids_root=vids_root):
               deleted_vids += 1
           log.info(
               "[%d/%d] %s %s -> %d segments (%d embedded) (%s)",
@@ -297,14 +311,15 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
   # Catch up any previously ingested segments left un-embedded by an interrupted run
   tail_emb = embed_pending_segments(db_path, omnievie_url=services.omnievie_url, force=False)
   embedded_segs += tail_emb["embedded"]
-  if tail_emb["failed"] == 0:
-    on_disk = list(iter_completed_video_files())
+  if allow_cleanup and tail_emb["failed"] == 0:
+    on_disk = list(iter_completed_video_files(vids_root))
     if on_disk:
-      seed_download_archive(db_path=db_path)
+      seed_download_archive(vids_root, archive_target, db_path=db_path)
       conn_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
       try:
         for vid, _, _, path in on_disk:
-          if is_video_fully_indexed(conn_ro, vid) and _remove_video_media_files(path):
+          if is_video_fully_indexed(conn_ro, vid) and _remove_video_media_files(
+              path, vids_root=vids_root):
             deleted_vids += 1
       finally:
         conn_ro.close()

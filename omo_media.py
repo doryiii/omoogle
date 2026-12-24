@@ -389,12 +389,16 @@ def transcribe_video(
   num_chunks = max(1, math.ceil(meta.duration_s / chunk_sec))
   all_words: list[dict] = []
   all_texts: list[str] = []
+  last_word_start = 0.0
   input_uri = f"file:{meta.path.resolve()}"
 
   with requests.Session() as sess:
     for c_idx in range(num_chunks):
       offset = c_idx * chunk_sec
-      dur = min(chunk_sec, max(1.0, meta.duration_s - offset))
+      rem = meta.duration_s - offset
+      if c_idx > 0 and rem < 0.35:
+        break
+      dur = min(chunk_sec, max(0.35, rem))
       cmd = [
           "ffmpeg",
           "-nostdin",
@@ -432,44 +436,64 @@ def transcribe_video(
       resp = sess.post(
           crispasr_endpoint,
           files={"file": (f"{meta.video_id}_{c_idx}.wav", proc.stdout, "audio/wav")},
-          data={"response_format": "verbose_json"},
+          data={
+              "response_format": "verbose_json",
+              "timestamp_granularities[]": "word",
+          },
           timeout=(5.0, 300.0),
       )
       resp.raise_for_status()
       payload = resp.json()
 
-      chunk_words = []
-      for seg in payload.get("segments") or []:
-        if not isinstance(seg, dict):
-          continue
-        no_speech = _num_or(seg.get("no_speech_prob"), 0.0)
-        if no_speech > 0.85:
-          continue
-        words = seg.get("words") or []
-        if words:
-          for w in words:
-            if not isinstance(w, dict):
-              continue
-            wt = str(w.get("word") or "").strip()
-            if not wt:
-              continue
-            ws = _num_or(w.get("start"), 0.0)
-            we = _num_or(w.get("end"), ws)
-            chunk_words.append({
-                "word": wt,
-                "start": round(offset + max(0.0, ws), 2),
-                "end": round(offset + max(ws, we), 2),
-            })
-        else:
-          st_txt = str(seg.get("text") or "").strip()
-          if st_txt:
-            ss = _num_or(seg.get("start"), 0.0)
-            se = _num_or(seg.get("end"), ss)
-            chunk_words.append({
-                "word": st_txt,
-                "start": round(offset + max(0.0, ss), 2),
-                "end": round(offset + max(ss, se), 2),
-            })
+      def _clamp_word(wt: str, rel_s: float, rel_e: float) -> None:
+        nonlocal last_word_start
+        cs = min(dur, max(0.0, rel_s))
+        ce = min(dur, max(cs, rel_e))
+        abs_s = round(max(last_word_start, min(meta.duration_s, offset + cs)), 2)
+        abs_e = round(max(abs_s, min(meta.duration_s, offset + ce)), 2)
+        last_word_start = abs_s
+        chunk_words.append({"word": wt, "start": abs_s, "end": abs_e})
+
+      chunk_words: list[dict] = []
+      raw_segments = payload.get("segments")
+      if isinstance(raw_segments, list) and raw_segments:
+        for seg in raw_segments:
+          if not isinstance(seg, dict):
+            continue
+          no_speech = _num_or(seg.get("no_speech_prob"), 0.0)
+          if no_speech > 0.85:
+            continue
+          words = seg.get("words") or []
+          if words:
+            for w in words:
+              if not isinstance(w, dict):
+                continue
+              wt = str(w.get("word") or "").strip()
+              if not wt:
+                continue
+              ws = _num_or(w.get("start"), 0.0)
+              we = _num_or(w.get("end"), ws)
+              _clamp_word(wt, ws, we)
+          else:
+            st_txt = str(seg.get("text") or "").strip()
+            if st_txt:
+              ss = _num_or(seg.get("start"), 0.0)
+              se = _num_or(seg.get("end"), ss)
+              _clamp_word(st_txt, ss, se)
+      elif isinstance(payload.get("words"), list) and payload["words"]:
+        for w in payload["words"]:
+          if not isinstance(w, dict):
+            continue
+          wt = str(w.get("word") or "").strip()
+          if not wt:
+            continue
+          ws = _num_or(w.get("start"), 0.0)
+          we = _num_or(w.get("end"), ws)
+          _clamp_word(wt, ws, we)
+      else:
+        top_txt = str(payload.get("text") or "").strip()
+        if top_txt:
+          _clamp_word(top_txt, 0.0, dur)
 
       if chunk_words:
         all_words.extend(chunk_words)
@@ -741,9 +765,10 @@ def build_video_segments(
     max_sec: float = 52.0,
     min_sec: float = 14.0,
     overlap_sec: float = 4.0,
+    frames_root: Path = FRAMES_ROOT,
 ) -> list[dict]:
   words = asr_data.get("words") or []
-  frames_dir = FRAMES_ROOT / meta.video_id
+  frames_dir = frames_root / meta.video_id
 
   def _select_segment_frames(s_start: float, s_end: float, max_k: int) -> list[dict]:
     cands = [kf for kf in keyframes if (s_start - 1.0) <= float(kf["t"]) <= (s_end + 1.0)]
@@ -808,7 +833,8 @@ def build_video_segments(
   cursor = 0.0
   i = 0
   while i < len(clauses):
-    if clauses[i]["start"] - cursor >= 25.0:
+    silent_thresh = 10.5 if cursor == 0.0 else 20.0
+    if clauses[i]["start"] - cursor >= silent_thresh:
       _emit_silent_span(cursor, clauses[i]["start"])
 
     win_start = clauses[i]["start"]
@@ -844,7 +870,7 @@ def build_video_segments(
     else:
       i = j
 
-  if meta.duration_s - cursor >= 25.0:
+  if meta.duration_s - cursor >= 20.0:
     _emit_silent_span(cursor, meta.duration_s)
   elif raw_windows:
     last_st, _, last_w = raw_windows[-1]

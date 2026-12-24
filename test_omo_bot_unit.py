@@ -55,6 +55,7 @@ from omo_media import (
     normalize_title,
     probe_duration,
     resolve_safe_frame_path,
+    transcribe_video,
     VIDS_ROOT,
 )
 from omo_vlm import (
@@ -877,9 +878,11 @@ class TestOmoMediaAndBot(unittest.TestCase):
           vlm_url="http://127.0.0.1:9",
           vlm_model="m",
       )
-      with patch("sync_channel.discover_videos", return_value=[meta]), \
-           patch("sync_channel.ingest_one_media", return_value=(meta, fake_segs, partial_vlms)), \
-           patch("sync_channel.iter_completed_video_files", return_value=[]):
+      with (
+          patch("sync_channel.discover_videos", return_value=[meta]),
+          patch("sync_channel.ingest_one_media", return_value=(meta, fake_segs, partial_vlms)),
+          patch("sync_channel.iter_completed_video_files", return_value=[]),
+      ):
         stats = index_unindexed_videos(services=services, db_path=db_p)
       self.assertEqual(stats["new_videos"], 0)
       self.assertEqual(stats["failed_videos"], 1)
@@ -1231,6 +1234,158 @@ class TestOmoMediaAndBot(unittest.TestCase):
     finally:
       for ext in ("", "-wal", "-shm"):
         Path(str(tmp_db) + ext).unlink(missing_ok=True)
+
+  def test_silent_intro_and_mid_gap_coverage_asr_bounds_and_custom_db_safety(self):
+    # 1. 15.5s silent intro and 22.0s mid-video silent pause are covered without dead zones
+    meta = VideoMeta(
+        video_id="WRviGXwe65I",
+        path=Path("/tmp/gap.mkv"),
+        upload_date="2026-08-08",
+        raw_title="Silent Gap Test",
+        clean_title="Silent Gap Test",
+        hashtags=[],
+        kind="video",
+        duration_s=120.0,
+    )
+    words = [
+        {
+            "word": "Hello",
+            "start": 15.5,
+            "end": 16.5
+        },
+        {
+            "word": "again",
+            "start": 38.8,
+            "end": 39.5
+        },
+    ]
+    kfs = [
+        {
+            "t": 5.0,
+            "file": "k0.jpg",
+            "novelty": 32
+        },
+        {
+            "t": 27.0,
+            "file": "k1.jpg",
+            "novelty": 32
+        },
+    ]
+    segs = build_video_segments(meta, {"text": "Hello again", "words": words}, kfs)
+    self.assertEqual(segs[0]["start_s"], 0.0)
+    self.assertTrue(any(s["start_s"] <= 27.0 <= s["end_s"] for s in segs))
+
+    # 2. transcribe_video clamps out-of-range timestamps, handles top-level words, skips <0.35s tail
+    with tempfile.TemporaryDirectory() as tmp:
+      tpath = Path(tmp)
+      wav_p = tpath / "sample.wav"
+      with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x01\x00" * 16100)  # ~2.01s -> 0.01s tail skipped
+      vmeta = VideoMeta(
+          video_id="vtPOAjYtm0w",
+          path=wav_p,
+          upload_date="2026-01-01",
+          raw_title="Audio",
+          clean_title="Audio",
+          hashtags=[],
+          kind="short",
+          duration_s=2.01,
+      )
+      post_calls = 0
+
+      class FakeASRResp:
+
+        def raise_for_status(self):
+          pass
+
+        def json(self):
+          return {
+              "text":
+                  " clamped words ",
+              "words": [
+                  {
+                      "word": "clamped",
+                      "start": -0.4,
+                      "end": -0.1
+                  },
+                  {
+                      "word": "words",
+                      "start": 1.2,
+                      "end": 9.9
+                  },
+              ],
+          }
+
+      def _fake_post(*args, **kwargs):
+        nonlocal post_calls
+        post_calls += 1
+        return FakeASRResp()
+
+      with patch("requests.Session.post", side_effect=_fake_post):
+        asr = transcribe_video(
+            vmeta,
+            crispasr_url="http://127.0.0.1:9080",
+            cache_dir=tpath / "asr",
+            chunk_sec=2.0,
+        )
+      self.assertEqual(post_calls, 1)
+      self.assertEqual(len(asr["words"]), 2)
+      self.assertEqual(asr["words"][0]["start"], 0.0)
+      self.assertGreaterEqual(asr["words"][0]["end"], asr["words"][0]["start"])
+      self.assertLessEqual(asr["words"][1]["end"], 2.0)
+
+      # 3. Alternate --db path does NOT auto-delete raw video files by default
+      vroot = tpath / "vids"
+      (vroot / "shorts").mkdir(parents=True)
+      raw_vid = vroot / "shorts" / "2026-01-01 - Keep Me [vtPOAjYtm0w].webm"
+      raw_vid.write_bytes(b"keep-me")
+      alt_db = tpath / "alt.db"
+      services = ServiceConfig(
+          omnievie_url="http://127.0.0.1:9",
+          crispasr_url="http://127.0.0.1:9",
+          vlm_url="http://127.0.0.1:9",
+          vlm_model="m",
+      )
+      ok_seg = [{
+          "seg_idx": 0,
+          "start_s": 0.0,
+          "end_s": 10.0,
+          "transcript": "hi",
+          "words": [],
+          "keyframes": []
+      }]
+      ok_vlm = [{
+          "on_screen_text": "",
+          "visual_props": "",
+          "topic_summary": "hi",
+          "search_queries": []
+      }]
+      raw_meta = VideoMeta(
+          video_id="vtPOAjYtm0w",
+          path=raw_vid,
+          upload_date="2026-01-01",
+          raw_title="Keep Me",
+          clean_title="Keep Me",
+          hashtags=[],
+          kind="short",
+          duration_s=10.0,
+      )
+      with (
+          patch("sync_channel.discover_videos", return_value=[raw_meta]),
+          patch("sync_channel.ingest_one_media", return_value=(raw_meta, ok_seg, ok_vlm)),
+          patch("sync_channel.embed_pending_segments", return_value={
+              "embedded": 1,
+              "failed": 0
+          }),
+          patch("sync_channel.is_video_fully_indexed", return_value=True),
+      ):
+        stats = index_unindexed_videos(services=services, db_path=alt_db, vids_root=vroot)
+      self.assertEqual(stats["new_videos"], 1)
+      self.assertEqual(stats["deleted_videos"], 0)
+      self.assertTrue(raw_vid.exists())
 
 
 if __name__ == "__main__":
