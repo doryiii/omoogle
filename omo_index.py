@@ -30,6 +30,7 @@ from omo_media import VALID_YT_ID_RE, VideoMeta, format_hhmmss, normalize_http_e
 
 NOISE_THETA = 0.38
 NOISE_BETA = 2.5
+DEFAULT_MIN_SIMILARITY = 0.50
 EVIE_SCALE = 127.0
 EVIE_DIM = 64
 EVIE_MAX_K = 128
@@ -1061,6 +1062,7 @@ class OmoHybridSearchEngine:
         modality_filter: Optional[str] = None,
         dedup_window_s: float = 45.0,
         max_per_video: int = 2,
+        min_similarity: float = DEFAULT_MIN_SIMILARITY,
         precomputed_query=None,
     ) -> list[dict]:
         if n <= 0:
@@ -1182,6 +1184,9 @@ class OmoHybridSearchEngine:
         picked_times_by_vid: dict[str, list[float]] = {}
 
         for sid in ranked_sids:
+            if results and q_parsed is not None and min_similarity > 0.0:
+                if sid_to_similarity.get(sid, 0.0) < min_similarity:
+                    continue
             seg = segments[sid]
             vid_id = seg["video_id"]
             if not VALID_YT_ID_RE.match(vid_id):

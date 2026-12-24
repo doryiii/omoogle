@@ -18,12 +18,13 @@ import numpy as np
 from PIL import Image
 
 from omo_bot import (
-    FIXED_RESULTS_COUNT,
+    MAX_RESULTS_COUNT,
     OmoSearchBot,
     SCOPE_TO_KINDS,
     SYNC_INTERVAL_HOURS,
     _safe_inline_text,
     format_discord_search_reply,
+    format_query_log_line,
 )
 from omo_index import (
     OmoHybridSearchEngine,
@@ -224,7 +225,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
 
     def test_discord_markdown_masked_link_and_url_defang_security(self):
         self.assertEqual(SYNC_INTERVAL_HOURS, 12.0)
-        self.assertEqual(FIXED_RESULTS_COUNT, 4)
+        self.assertEqual(MAX_RESULTS_COUNT, 4)
         self.assertEqual(set(SCOPE_TO_KINDS.keys()), {"all", "shorts", "videos", "streams"})
 
         # Clean parentheses in legitimate titles (no ugly '\(')
@@ -267,6 +268,16 @@ class TestOmoMediaAndBot(unittest.TestCase):
                 "similarity": 0.745,
             },
             {
+                # Below 0.50 cosine similarity cutoff -> omitted from 'See also'
+                "kind": "short",
+                "title": "Small Phone, Big Performance, Cheap Price!",
+                "upload_date": "2025-05-22",
+                "timestamp_s": 0.0,
+                "timestamp_str": "00:00",
+                "url": "https://youtu.be/vtPOAjYtm0w",
+                "similarity": 0.464,
+            },
+            {
                 # Malformed/injected URL must be rejected by SAFE_YT_URL_RE
                 "kind": "short",
                 "title": "Bad URL",
@@ -292,8 +303,27 @@ class TestOmoMediaAndBot(unittest.TestCase):
             "(2025-12-10 stream) @ `10:15` *(cosine 0.745)*"
         )
         self.assertEqual(msg, expected)
+        self.assertNotIn("Small Phone", msg)
         self.assertNotIn("T420", msg)
         self.assertNotIn("evil.example", msg)
+
+        # When only #1 passes the 0.50 cutoff, '-# See also' is omitted completely
+        single_msg = format_discord_search_reply("taco", [hits[0], hits[2]])
+        self.assertNotIn("See also", single_msg)
+
+        # Even if #1 itself is below 0.50, #1 is ALWAYS shown (with no 'See also')
+        low_top_msg = format_discord_search_reply("offtopic", [hits[2], hits[2]])
+        self.assertIn("Small Phone, Big Performance, Cheap Price!", low_top_msg)
+        self.assertIn("*(cosine 0.464)*", low_top_msg)
+        self.assertNotIn("See also", low_top_msg)
+
+        # Per-query log line includes user, query, top1 title + URL + cosine, and strips newline/ANSI injection
+        log_ln = format_query_log_line("dory\n\x1b[31mFAKE", 42, "taco\nspoof", "all", hits)
+        self.assertNotIn("\n", log_ln)
+        self.assertNotIn("\x1b", log_ln)
+        self.assertIn("dory FAKE (42) searched 'taco spoof'", log_ln)
+        self.assertIn("'How To Clean Your Thinkpad! (and make pizza?)'", log_ln)
+        self.assertIn("(https://youtu.be/WRviGXwe65I?t=42) cosine=0.812", log_ln)
 
         no_hit_msg = format_discord_search_reply("@everyone [[Nitro](https://evil.tld)] discord.gg/xyz", [])
         self.assertIn("@\u200beveryone", no_hit_msg)

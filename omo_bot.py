@@ -20,13 +20,14 @@ import asyncio
 import concurrent.futures
 import os
 import re
+import time
 from pathlib import Path
 from typing import Literal
 
 import discord
 from discord import app_commands
 
-from omo_index import OmoHybridSearchEngine
+from omo_index import DEFAULT_MIN_SIMILARITY, OmoHybridSearchEngine
 from omo_media import (
     ServiceConfig,
     add_service_cli_args,
@@ -37,13 +38,14 @@ from sync_channel import DEFAULT_PROD_DB, run_sync_cycle
 
 SYNC_INTERVAL_HOURS = 12.0
 SYNC_INTERVAL_SECONDS = SYNC_INTERVAL_HOURS * 3600.0
-FIXED_RESULTS_COUNT = 4
+MAX_RESULTS_COUNT = 4
 DISCORD_MAX_CHARS = 1950
 MAX_CONCURRENT_SEARCHES = 4
 SEARCH_TIMEOUT_SECONDS = 15.0
 NO_MENTIONS = discord.AllowedMentions.none()
 
 SAFE_YT_URL_RE = re.compile(r"^https://youtu\.be/[A-Za-z0-9_-]{11}(?:\?t=[0-9]{1,6})?$")
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
 URL_SCHEME_DEFANG_RE = re.compile(r"(?i)\b(https?|steam|discord)://")
 INVITE_DEFANG_RE = re.compile(r"(?i)\b(discord\.gg|discordapp\.com/invite)/")
@@ -78,6 +80,38 @@ def _safe_inline_text(raw: str, max_len: int = 160, *, for_link_label: bool = Fa
     return escaped
 
 
+def _clean_log_text(raw: str, max_len: int = 140) -> str:
+    """Strips control/ANSI/newline/bidi chars so untrusted user/query text stays on one clean log line."""
+    cleaned = ANSI_CSI_RE.sub("", str(raw or ""))
+    cleaned = CONTROL_AND_BIDI_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return (cleaned[: max_len - 3] + "...") if len(cleaned) > max_len else cleaned
+
+
+def _hit_display_score(hit: dict) -> float:
+    sim = float(hit.get("similarity") or 0.0)
+    if sim <= 0.0:
+        sim = float(hit.get("dense_score") or hit.get("hybrid_score") or 0.0)
+    return sim
+
+
+def format_query_log_line(user_name: str, user_id: int | str, query: str, scope: str, hits: list[dict]) -> str:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    u_clean = _clean_log_text(user_name, max_len=64)
+    q_clean = _clean_log_text(query, max_len=140)
+    filt_part = f" (filter={scope})" if scope != "all" else ""
+    valid_hits = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
+    if not valid_hits:
+        return f"[omo-bot] {ts} | {u_clean} ({user_id}) searched {q_clean!r}{filt_part} -> no hits"
+    top = valid_hits[0]
+    t_clean = _clean_log_text(top.get("title") or "Untitled", max_len=90)
+    score = _hit_display_score(top)
+    return (
+        f"[omo-bot] {ts} | {u_clean} ({user_id}) searched {q_clean!r}{filt_part} "
+        f"-> {t_clean!r} ({top['url']}) cosine={score:.3f}"
+    )
+
+
 def _format_hit_line(hit: dict, suppress_embed: bool) -> str:
     """
     Formats a single hit as:
@@ -97,34 +131,46 @@ def _format_hit_line(hit: dict, suppress_embed: bool) -> str:
     url_target = f"<{url}>" if suppress_embed else url
     linked_title = f"[**{title}**]({url_target})"
 
-    sim = float(hit.get("similarity") or 0.0)
-    if sim <= 0.0:
-        sim = float(hit.get("dense_score") or hit.get("hybrid_score") or 0.0)
-    score_part = f"*(cosine {sim:.3f})*"
+    score_part = f"*(cosine {_hit_display_score(hit):.3f})*"
 
     return f"{linked_title} {meta_paren}{ts_part} {score_part}"
 
 
-def format_discord_search_reply(query: str, hits: list[dict], scope: str = "all") -> str:
+def format_discord_search_reply(
+    query: str,
+    hits: list[dict],
+    scope: str = "all",
+    min_similarity: float = DEFAULT_MIN_SIMILARITY,
+) -> str:
     """
     Formats search hits cleanly for Discord:
-      - #1 result uses `[**title**](url)` so Discord unfurls one inline YouTube player.
-      - Remaining results appear under `-# See also` as a bulleted list with
-        `[**title**](<url>)` so extra embeds are suppressed.
+      - #1 result is always shown (even if below `min_similarity`) using `[**title**](url)`
+        so Discord unfurls one inline YouTube player.
+      - Up to 3 remaining results with similarity >= `min_similarity` appear under `-# See also`
+        with `[**title**](<url>)` so extra embeds are suppressed.
     """
     safe_q = _safe_inline_text(query, max_len=120)
-    valid_hits = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
+    url_valid = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
 
-    if not valid_hits:
+    if not url_valid:
         scope_note = f" (filter: {scope})" if scope != "all" else ""
         return f"No matching @omoimei clips found for {safe_q}{scope_note}."
 
-    lines: list[str] = [_format_hit_line(valid_hits[0], suppress_embed=False)]
+    top_hit = url_valid[0]
+    see_also_hits = []
+    for h in url_valid[1:]:
+        if "similarity" in h:
+            sim = float(h.get("similarity") or 0.0)
+            if sim > 0.0 and sim < min_similarity:
+                continue
+        see_also_hits.append(h)
 
-    if len(valid_hits) > 1:
+    lines: list[str] = [_format_hit_line(top_hit, suppress_embed=False)]
+
+    if see_also_hits:
         lines.append("")
         lines.append("-# See also")
-        for h in valid_hits[1:]:
+        for h in see_also_hits:
             bullet = f"- {_format_hit_line(h, suppress_embed=True)}"
             if sum(len(x) + 1 for x in lines) + len(bullet) > DISCORD_MAX_CHARS:
                 break
@@ -240,12 +286,16 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
                     return await asyncio.to_thread(
                         bot.engine.search,
                         trimmed_q,
-                        n=FIXED_RESULTS_COUNT,
+                        n=MAX_RESULTS_COUNT,
                         allowed_kinds=allowed_kinds,
                         max_per_video=1,
                     )
 
             hits = await asyncio.wait_for(_run_bounded(), timeout=SEARCH_TIMEOUT_SECONDS)
+            print(
+                format_query_log_line(str(interaction.user), interaction.user.id, trimmed_q, filter, hits),
+                flush=True,
+            )
             msg = format_discord_search_reply(trimmed_q, hits, scope=filter)
         except Exception as e:
             search_failed = True
@@ -309,7 +359,7 @@ def main():
         try:
             hits = engine.search(
                 args.cli_query,
-                n=FIXED_RESULTS_COUNT,
+                n=MAX_RESULTS_COUNT,
                 allowed_kinds=SCOPE_TO_KINDS[args.cli_filter],
                 max_per_video=1,
             )
