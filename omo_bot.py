@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discord /omo slash-command bot for @omoimei video search."""
+"""Discord slash-command bot for YouTube channel semantic video search."""
 
 from __future__ import annotations
 
@@ -15,6 +15,11 @@ from typing import Literal
 import discord
 from discord import app_commands
 
+from channel_config import (
+    DISCORD_TOKEN_ENV,
+    SLASH_COMMAND_DESCRIPTION,
+    SLASH_COMMAND_NAME,
+)
 from omo_index import DEFAULT_MIN_SIMILARITY, OmoHybridSearchEngine
 from omo_media import (
     ServiceConfig,
@@ -177,15 +182,17 @@ class OmoSearchBot(discord.Client):
     self.engine = engine
     self.services = services
     self.search_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
-    self._sync_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1,
-                                                                thread_name_prefix="omo-sync")
+    self._sync_executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix=f"{SLASH_COMMAND_NAME}-sync",
+    )
     self._sync_task: asyncio.Task | None = None
     self._sync_lock = asyncio.Lock()
 
   async def setup_hook(self) -> None:
     try:
       await self.tree.sync()
-      log.info("Synced /omo command")
+      log.info("Synced /%s command", SLASH_COMMAND_NAME)
     except discord.HTTPException as e:
       log.warning("Command sync failed: %s", e)
 
@@ -239,7 +246,7 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
   engine = OmoHybridSearchEngine(db_path=db_path, omnievie_url=services.omnievie_url)
   bot = OmoSearchBot(engine=engine, services=services)
 
-  @bot.tree.command(name="omo", description="Search @omoimei videos")
+  @bot.tree.command(name=SLASH_COMMAND_NAME, description=SLASH_COMMAND_DESCRIPTION)
   @app_commands.describe(
       query="What to search for",
       filter="Filter by video type (default: all)",
@@ -323,15 +330,15 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
 def _load_bot_token(token_file: str) -> str:
   if token_file:
     return Path(token_file).read_text(encoding="utf-8").strip()
-  return os.environ.get("OMO_DISCORD_TOKEN", "").strip()
+  return os.environ.get(DISCORD_TOKEN_ENV, "").strip()
 
 
 def main():
-  parser = argparse.ArgumentParser(description="Discord /omo video search bot.")
+  parser = argparse.ArgumentParser(description=f"Discord /{SLASH_COMMAND_NAME} video search bot.")
   parser.add_argument(
       "--token-file",
       default="",
-      help="Discord bot token file (or set OMO_DISCORD_TOKEN)",
+      help=f"Discord bot token file (or set {DISCORD_TOKEN_ENV})",
   )
   parser.add_argument("--db", default=str(DEFAULT_PROD_DB), help="SQLite search DB path")
   parser.add_argument("--cli-query",
@@ -366,7 +373,7 @@ def main():
   services = parse_service_config_or_error(parser, args)
   token = _load_bot_token(args.token_file)
   if not token:
-    raise SystemExit("Discord token required (set OMO_DISCORD_TOKEN or pass --token-file)")
+    raise SystemExit(f"Discord token required (set {DISCORD_TOKEN_ENV} or pass --token-file)")
 
   discord.utils.setup_logging()
   bot = build_bot(db_path=db_p, services=services)

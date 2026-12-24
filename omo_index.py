@@ -19,6 +19,7 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
+from channel_config import CHANNEL_STOPWORDS
 from omo_media import (
     VALID_YT_ID_RE,
     VideoMeta,
@@ -36,7 +37,7 @@ EVIE_SCALE = 127.0
 EVIE_DIM = 64
 EVIE_MAX_K = 128
 
-STOPWORDS = {
+BASE_STOPWORDS = frozenset({
     "a",
     "an",
     "and",
@@ -81,19 +82,17 @@ STOPWORDS = {
     "who",
     "why",
     "with",
-    "omo",
-    "omoimei",
     "video",
     "videos",
     "short",
     "shorts",
     "stream",
-    "vtuber",
     "part",
     "clip",
     "talking",
     "about",
-}
+})
+STOPWORDS = BASE_STOPWORDS | frozenset(w.lower() for w in CHANNEL_STOPWORDS)
 
 UNICODE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")

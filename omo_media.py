@@ -19,6 +19,12 @@ import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+from channel_config import (
+    STREAM_DURATION_THRESHOLD_S,
+    STREAM_KEYWORD_MIN_DURATION_S,
+    STREAM_TITLE_KEYWORDS,
+)
+
 WORKSPACE_DIR = Path(__file__).resolve().parent
 VIDS_ROOT = WORKSPACE_DIR / "vids"
 CACHE_ROOT = WORKSPACE_DIR / ".cache"
@@ -254,12 +260,11 @@ def classify_video_kind(path: Path, duration_s: float, clean_title: str, info: d
   live_status = str(info.get("live_status") or "")
   if live_status == "was_live" or info.get("was_live") is True:
     return "stream"
-  if duration_s >= 2700.0:
+  if duration_s >= STREAM_DURATION_THRESHOLD_S:
     return "stream"
   tl = clean_title.lower()
-  if any(k in tl
-         for k in ("!discord", "breakfast and tech with omo", "first time pokemon", "runthrough")):
-    if duration_s >= 1800.0:
+  if STREAM_TITLE_KEYWORDS and any(k in tl for k in STREAM_TITLE_KEYWORDS):
+    if duration_s >= STREAM_KEYWORD_MIN_DURATION_S:
       return "stream"
   return "video"
 

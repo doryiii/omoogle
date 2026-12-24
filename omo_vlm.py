@@ -14,6 +14,13 @@ from typing import Optional
 import requests
 from requests.adapters import HTTPAdapter
 
+from channel_config import (
+    VLM_CHANNEL_DESCRIPTION,
+    VLM_ON_SCREEN_TEXT_INSTRUCTION,
+    VLM_SEARCH_QUERIES_INSTRUCTION,
+    VLM_TOPIC_SUMMARY_INSTRUCTION,
+    VLM_VISUAL_PROPS_INSTRUCTION,
+)
 from omo_media import (
     CACHE_ROOT,
     VideoMeta,
@@ -26,25 +33,15 @@ from omo_media import (
 log = logging.getLogger("omo_vlm")
 
 SEGMENT_VLM_SYSTEM_PROMPT = (
-    'You are indexing video segments from the tech & gaming VTuber YouTube channel "omoimei" '
-    "for semantic search.\n"
+    f"You are indexing video segments from {VLM_CHANNEL_DESCRIPTION} for semantic search.\n"
     "You receive a timestamped keyframe contact sheet and the rough ASR audio transcript for "
     "one segment.\n"
     "Return ONLY a valid JSON object with these exact 4 keys:\n"
     "{\n"
-    '  "on_screen_text": "Exact notable text visible on screen: captions, terminal commands, '
-    "distro/OS UIs, laptop/phone model names, spec sheets, prices, memes, or game "
-    "UI/dialogue/Pokemon names. Omit generic stream overlay chrome like '!discord' or chat "
-    'usernames unless central.",\n'
-    '  "visual_props": "1-2 concise sentences naming ONLY distinctive searchable objects, '
-    "hardware (e.g. ThinkPad TrackPoint, PCB, battery, Sony Xperia, MacBook), plushies/memes "
-    "(e.g. Blahaj shark plush, pizza, Milo tin), software/websites, or specific game scenes. "
-    "NEVER describe the VTuber anime avatar's hair/eyes/outfit or generic room backdrop.\",\n"
-    '  "topic_summary": "1-2 crisp sentences summarizing what is being discussed or '
-    "demonstrated, correcting any ASR phonetic typos of tech/brand/Pokemon terms (e.g. "
-    "ThinkPad T480/T440p/X220/P52, Let's Note, Arch Linux, Libreboot, Blahaj, Gardevoir).\",\n"
-    '  "search_queries": ["5 to 7 short, natural search phrases (2-5 words each) a viewer '
-    "would type to find this exact clip or moment. Do NOT include 'omoimei' or 'vtuber'.\"]\n"
+    f'  "on_screen_text": {json.dumps(VLM_ON_SCREEN_TEXT_INSTRUCTION)},\n'
+    f'  "visual_props": {json.dumps(VLM_VISUAL_PROPS_INSTRUCTION)},\n'
+    f'  "topic_summary": {json.dumps(VLM_TOPIC_SUMMARY_INSTRUCTION)},\n'
+    f'  "search_queries": [{json.dumps(VLM_SEARCH_QUERIES_INSTRUCTION)}]\n'
     "}")
 
 

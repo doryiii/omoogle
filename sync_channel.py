@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""YouTube channel sync and incremental indexer for @omoimei."""
+"""YouTube channel sync and incremental video indexer."""
 
 from __future__ import annotations
 
@@ -16,6 +16,12 @@ from pathlib import Path
 
 import discord.utils
 
+from channel_config import (
+    CHANNEL_NAME,
+    CHANNEL_URL,
+    DEFAULT_DB_FILENAME,
+    SYNC_LOCK_FILENAME,
+)
 from omo_index import embed_pending_segments, ensure_omo_schema, upsert_video_and_segments
 from omo_media import (
     VALID_YT_ID_RE,
@@ -34,10 +40,10 @@ from omo_media import (
 )
 from omo_vlm import analyze_video_segments_parallel
 
-CHANNEL_HANDLE = "https://www.youtube.com/@omoimei"
+CHANNEL_HANDLE = CHANNEL_URL.rstrip("/")
 ARCHIVE_FILE = VIDS_ROOT / "download_archive.txt"
-DEFAULT_PROD_DB = WORKSPACE_DIR / "omo_search.db"
-SYNC_LOCK_FILE = WORKSPACE_DIR / ".omo_sync.lock"
+DEFAULT_PROD_DB = WORKSPACE_DIR / DEFAULT_DB_FILENAME
+SYNC_LOCK_FILE = WORKSPACE_DIR / SYNC_LOCK_FILENAME
 
 log = logging.getLogger("sync_channel")
 _asr_lock = threading.Lock()
@@ -324,7 +330,7 @@ def run_sync_cycle(
 
 
 def main():
-  parser = argparse.ArgumentParser(description="Sync and index @omoimei videos.")
+  parser = argparse.ArgumentParser(description=f"Sync and index {CHANNEL_NAME} videos.")
   parser.add_argument("--db", default=str(DEFAULT_PROD_DB))
   add_service_cli_args(parser)
   args = parser.parse_args()
