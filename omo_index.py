@@ -773,24 +773,27 @@ def snap_spoken_timestamp(query_str: str,
 
   q_stems = {qt: _stem_lite(qt) for qt in q_toks}
 
-  def _word_matches(word_str: str) -> set[str]:
-    tokens = UNICODE_WORD_RE.findall(str(word_str))
+  def _word_matches(word_str: str) -> dict[str, float]:
+    raw_str = str(word_str)
+    tokens = UNICODE_WORD_RE.findall(raw_str)
     if not tokens:
-      return set()
-    w_clean = fold_diacritics("".join(tokens)).lower()
-    if len(w_clean) < 2:
-      return set()
-    w_stem = _stem_lite(w_clean)
-    hits = set()
-    for qt in q_toks:
-      if qt == w_clean or q_stems[qt] == w_stem:
-        hits.add(qt)
-      elif len(qt) == 3 and w_clean == qt + "s":
-        hits.add(qt)
-      elif len(qt) >= 4 and len(w_clean) >= 4:
-        shorter, longer = (qt, w_clean) if len(qt) <= len(w_clean) else (w_clean, qt)
-        if longer.startswith(shorter) and (len(shorter) >= 5 or len(shorter) / len(longer) >= 0.75):
-          hits.add(qt)
+      return {}
+    candidates = [fold_diacritics(t).lower() for t in tokens]
+    if 1 < len(tokens) <= 3 and not any(ch.isspace() for ch in raw_str) and "/" not in raw_str:
+      candidates.append(fold_diacritics("".join(tokens)).lower())
+
+    hits: dict[str, float] = {}
+    for w_clean in candidates:
+      if len(w_clean) < 2:
+        continue
+      w_stem = _stem_lite(w_clean)
+      for qt in q_toks:
+        if qt == w_clean or q_stems[qt] == w_stem or (len(qt) == 3 and w_clean == qt + "s"):
+          hits[qt] = 1.0
+        elif len(qt) >= 4 and len(w_clean) >= 4 and hits.get(qt, 0.0) < 0.75:
+          shorter, longer = (qt, w_clean) if len(qt) <= len(w_clean) else (w_clean, qt)
+          if longer.startswith(shorter) and (len(shorter) / len(longer)) >= 0.75:
+            hits[qt] = 0.75
     return hits
 
   best_score = 0.0
@@ -800,17 +803,19 @@ def snap_spoken_timestamp(query_str: str,
     if not first_hits:
       continue
     t0 = float(w.get("start", 0.0))
-    matched_q = set(first_hits)
+    matched_q = dict(first_hits)
     j = i + 1
     while j < len(words) and float(words[j].get("start", 0.0)) - t0 <= 6.5:
-      matched_q |= _word_matches(words[j].get("word", ""))
+      for qt, weight in _word_matches(words[j].get("word", "")).items():
+        if weight > matched_q.get(qt, 0.0):
+          matched_q[qt] = weight
       j += 1
-    sc = float(len(matched_q))
+    sc = float(sum(matched_q.values()))
     if sc > best_score:
       best_score = sc
       best_time = t0
 
-  if best_time is not None and best_score >= 1.0:
+  if best_time is not None and best_score >= 0.75:
     return max(float(seg_meta["start_s"]), round(best_time - lead_in_s, 1))
   return None
 
@@ -851,7 +856,7 @@ def localize_evie_clip_timestamp(
       continue
     g0 = max(0, min(num_groups - 1, int(span[0])))
     g1 = max(g0, min(num_groups - 1, int(span[1])))
-    heat[g0:g1 + 1] += c_val
+    heat[g0:g1 + 1] += c_val / float(g1 - g0 + 1)
 
   peak_g = int(np.argmax(heat))
   if not (float(heat[peak_g]) > 0.0):
@@ -859,7 +864,9 @@ def localize_evie_clip_timestamp(
   gt = group_times[peak_g]
   if not isinstance(gt, (list, tuple)) or len(gt) < 2:
     return None
-  peak_t = 0.5 * (float(gt[0]) + float(gt[1]))
+  g_start = float(gt[0])
+  g_mid = 0.5 * (g_start + float(gt[1]))
+  peak_t = min(g_mid, g_start + max(0.0, lead_in_s))
   snapped = max(0.0, round(peak_t - lead_in_s, 1))
   if seg_start_s is not None:
     snapped = max(max(0.0, float(seg_start_s) - lead_in_s), snapped)

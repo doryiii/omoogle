@@ -300,6 +300,16 @@ class TestOmoMediaAndBot(unittest.TestCase):
                 "end": 102.8
             },  # must NOT match 'thinkpad' via 4-char 'thin'
             {
+                "word": "think",
+                "start": 102.9,
+                "end": 103.0
+            },  # must NOT hijack 1-word 'thinkpad' via 5-char 'think'
+            {
+                "word": "T480/T440p",
+                "start": 115.0,
+                "end": 115.8
+            },  # slashed compound token must match 'T440p' individually
+            {
                 "word": "in",
                 "start": 103.0,
                 "end": 103.2
@@ -344,6 +354,12 @@ class TestOmoMediaAndBot(unittest.TestCase):
     # 'ds' should not match 'words'
     self.assertIsNone(snap_spoken_timestamp("ds", seg, lead_in_s=2.0))
 
+    # 1-word 'thinkpad' must ignore 'think' at 102.9s and snap to 'ThinkPads.' at 129.6s (-2s)
+    self.assertAlmostEqual(snap_spoken_timestamp("thinkpad", seg, lead_in_s=2.0), 127.6, places=1)
+
+    # Slashed token 'T480/T440p' at 115.0s must match 'T440p' (-2s = 113.0s)
+    self.assertAlmostEqual(snap_spoken_timestamp("T440p", seg, lead_in_s=2.0), 113.0, places=1)
+
   def test_localize_evie_clip_timestamp_and_nan_safety(self):
     codes = np.zeros((3, 64), dtype=np.int8)
     codes[0, 0] = 127
@@ -372,6 +388,27 @@ class TestOmoMediaAndBot(unittest.TestCase):
     # NaN in query vector returns None safely instead of poisoning argmax
     q_nan = {**q_video, "vectors": np.full((2, 64), np.nan, dtype=np.float32)}
     self.assertIsNone(localize_evie_clip_timestamp(q_nan, codes, cluster_spans, group_times))
+
+    # Overlapping multi-group background spans must not drown out a pinpoint 1-group cluster,
+    # and wide temporal groups must snap to group onset rather than mid-group
+    overlap_spans = [[0, 1], [1, 2], [2, 2]]
+    wide_groups = [[10.0, 30.0], [30.0, 50.0], [50.0, 74.0]]
+    q_multi = np.zeros((3, 64), dtype=np.float32)
+    q_multi[0, 0] = 0.75  # [0, 1] -> 0.185/group
+    q_multi[1, 1] = 0.75  # [1, 2] -> 0.185/group
+    q_multi[2, 2] = 0.70  # [2, 2] -> 0.320 on group 2 (0.505 > 0.370)
+    loc_wide = localize_evie_clip_timestamp(
+        {
+            "vectors": q_multi,
+            "weights": np.ones(3, dtype=np.float32),
+            "content_mask": np.array([True, True, True]),
+        },
+        codes,
+        overlap_spans,
+        wide_groups,
+        lead_in_s=2.0,
+    )
+    self.assertAlmostEqual(loc_wide, 50.0, places=1)
 
   def test_seed_download_archive_skips_part_files_and_handles_missing_newline(self):
     with tempfile.TemporaryDirectory() as tmp:
