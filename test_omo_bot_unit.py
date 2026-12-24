@@ -33,6 +33,7 @@ from omo_index import (
     OmoHybridSearchEngine,
     ensure_omo_schema,
     extract_query_tokens,
+    is_video_fully_indexed,
     localize_evie_clip_timestamp,
     rebuild_omo_fts,
     snap_spoken_timestamp,
@@ -53,7 +54,7 @@ from omo_media import (
     resolve_safe_frame_path,
     VIDS_ROOT,
 )
-from sync_channel import _remove_video_media_files, seed_download_archive
+from sync_channel import _remove_video_media_files, index_unindexed_videos, seed_download_archive
 
 
 class TestOmoMediaAndBot(unittest.TestCase):
@@ -258,6 +259,20 @@ class TestOmoMediaAndBot(unittest.TestCase):
     self.assertGreaterEqual(len(segs_l), 3)
     self.assertEqual(segs_l[0]["start_s"], 0.0)
     self.assertEqual(segs_l[0]["transcript"], "")
+
+    # Silent stream with 0 speech words and 0 keyframes still emits >= 1 fallback segment
+    silent_stream = VideoMeta(
+        video_id="aiVM3Q8tgxE",
+        path=Path("/tmp/silent.mkv"),
+        upload_date="2025-12-10",
+        raw_title="Silent Stream",
+        clean_title="Silent Stream",
+        hashtags=[],
+        kind="stream",
+        duration_s=180.0,
+    )
+    segs_silent = build_video_segments(silent_stream, {"text": "", "words": []}, [])
+    self.assertGreaterEqual(len(segs_silent), 1)
 
   def test_snap_spoken_timestamp_diacritics_and_no_prefix_collisions(self):
     seg = {
@@ -754,6 +769,95 @@ class TestOmoMediaAndBot(unittest.TestCase):
     ):
       with self.assertRaises(ValueError):
         ServiceConfig(**bad_kwargs)
+
+  def test_partial_vlm_failure_and_is_video_fully_indexed_guard_deletion(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tpath = Path(tmp)
+      db_p = tpath / "guard.db"
+      vid_file = tpath / "2026-08-08 - Guard Test [WRviGXwe65I].webm"
+      vid_file.write_bytes(b"raw-video")
+      meta = VideoMeta(
+          video_id="WRviGXwe65I",
+          path=vid_file,
+          upload_date="2026-08-08",
+          raw_title="Guard Test",
+          clean_title="Guard Test",
+          hashtags=[],
+          kind="video",
+          duration_s=120.0,
+      )
+      fake_segs = [
+          {
+              "seg_idx": 0,
+              "start_s": 0.0,
+              "end_s": 60.0,
+              "transcript": "hello",
+              "words": [],
+              "keyframes": []
+          },
+          {
+              "seg_idx": 1,
+              "start_s": 60.0,
+              "end_s": 120.0,
+              "transcript": "world",
+              "words": [],
+              "keyframes": []
+          },
+      ]
+      # 1 segment succeeded, 1 segment failed VLM -> must NOT upsert or delete raw video
+      partial_vlms = [
+          {
+              "on_screen_text": "",
+              "visual_props": "",
+              "topic_summary": "ok",
+              "search_queries": []
+          },
+          {
+              "on_screen_text": "",
+              "visual_props": "",
+              "topic_summary": "",
+              "search_queries": [],
+              "error": "503"
+          },
+      ]
+      services = ServiceConfig(
+          omnievie_url="http://127.0.0.1:9",
+          crispasr_url="http://127.0.0.1:9",
+          vlm_url="http://127.0.0.1:9",
+          vlm_model="m",
+      )
+      with patch("sync_channel.discover_videos", return_value=[meta]), \
+           patch("sync_channel.ingest_one_media", return_value=(meta, fake_segs, partial_vlms)), \
+           patch("sync_channel.iter_completed_video_files", return_value=[]):
+        stats = index_unindexed_videos(services=services, db_path=db_p)
+      self.assertEqual(stats["new_videos"], 0)
+      self.assertEqual(stats["failed_videos"], 1)
+      self.assertTrue(vid_file.exists())
+
+      # Verify is_video_fully_indexed checks all expected evie_records fields and FTS rows
+      conn = sqlite3.connect(str(db_p))
+      ensure_omo_schema(conn)
+      full_vlms = [partial_vlms[0], partial_vlms[0]]
+      sids = upsert_video_and_segments(conn, meta, fake_segs, full_vlms)
+      self.assertFalse(is_video_fully_indexed(conn, meta.video_id))
+      # Only 'spoken' present (missing 'vlm_context') -> still False!
+      for sid in sids:
+        conn.execute(
+            "INSERT INTO evie_records (seg_id, field, modality, k, codes_i8) "
+            "VALUES (?, 'spoken', 'text', 1, ?)",
+            (sid, b"\x01" * 64),
+        )
+      conn.commit()
+      self.assertFalse(is_video_fully_indexed(conn, meta.video_id))
+      for sid in sids:
+        conn.execute(
+            "INSERT INTO evie_records (seg_id, field, modality, k, codes_i8) "
+            "VALUES (?, 'vlm_context', 'text', 1, ?)",
+            (sid, b"\x01" * 64),
+        )
+      conn.commit()
+      self.assertTrue(is_video_fully_indexed(conn, meta.video_id))
+      conn.close()
 
 
 if __name__ == "__main__":

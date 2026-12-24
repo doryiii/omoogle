@@ -679,6 +679,69 @@ def embed_pending_segments(
     conn.close()
 
 
+def is_video_fully_indexed(conn: sqlite3.Connection, video_id: str) -> bool:
+  """
+  Verifies that `video_id` exists in `videos`, has >=1 segment, has FTS5 rows in both
+  porter and trigram tables for every segment, and has every expected OmniEVIE field.
+  """
+  old_factory = conn.row_factory
+  conn.row_factory = sqlite3.Row
+  try:
+    cur = conn.cursor()
+    vrow_raw = cur.execute("SELECT * FROM videos WHERE video_id = ?", (video_id,)).fetchone()
+    if vrow_raw is None:
+      return False
+    vrow = dict(vrow_raw)
+    srows = cur.execute(
+        "SELECT * FROM segments WHERE video_id = ? ORDER BY seg_id ASC",
+        (video_id,),
+    ).fetchall()
+    if not srows:
+      return False
+
+    sids = [int(r["seg_id"]) for r in srows]
+    ph = ",".join("?" * len(sids))
+    porter_sids = {
+        int(r[0]) for r in cur.execute(
+            f"SELECT seg_id FROM segments_fts_porter WHERE seg_id IN ({ph})",
+            sids,
+        ).fetchall()
+    }
+    trigram_sids = {
+        int(r[0]) for r in cur.execute(
+            f"SELECT seg_id FROM segments_fts_trigram WHERE seg_id IN ({ph})",
+            sids,
+        ).fetchall()
+    }
+    if len(porter_sids) != len(sids) or len(trigram_sids) != len(sids):
+      return False
+
+    have_map: dict[int, set[str]] = {}
+    for r in cur.execute(
+        f"SELECT seg_id, field FROM evie_records WHERE seg_id IN ({ph})",
+        sids,
+    ).fetchall():
+      have_map.setdefault(int(r[0]), set()).add(str(r[1]))
+
+    for sraw in srows:
+      s = dict(sraw)
+      sid = int(s["seg_id"])
+      wanted = set(build_segment_text_fields(s, vrow).keys())
+      try:
+        raw_kfs = json.loads(s["keyframes_json"] or "[]")
+      except (json.JSONDecodeError, TypeError):
+        raw_kfs = []
+      if any(
+          isinstance(kf, dict) and resolve_safe_frame_path(kf.get("abs_path") or "") is not None
+          for kf in raw_kfs):
+        wanted.add("visual_clip")
+      if not wanted or not wanted.issubset(have_map.get(sid, set())):
+        return False
+    return True
+  finally:
+    conn.row_factory = old_factory
+
+
 # ---------------------------------------------------------------------------
 # Timestamp Snapping (Spoken Word Window + OmniEVIE ST-HAC Cluster Localization)
 # ---------------------------------------------------------------------------

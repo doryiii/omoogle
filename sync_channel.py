@@ -22,7 +22,12 @@ from channel_config import (
     DEFAULT_DB_FILENAME,
     SYNC_LOCK_FILENAME,
 )
-from omo_index import embed_pending_segments, ensure_omo_schema, upsert_video_and_segments
+from omo_index import (
+    embed_pending_segments,
+    ensure_omo_schema,
+    is_video_fully_indexed,
+    upsert_video_and_segments,
+)
 from omo_media import (
     VALID_YT_ID_RE,
     VIDS_ROOT,
@@ -242,14 +247,22 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
       for idx, meta in enumerate(new_vids, start=1):
         try:
           _, segs, vlms = ingest_one_media(meta, services=services, force=False)
+          if not segs:
+            failed_vids += 1
+            log.warning("[%d/%d] Skipping %s (0 segments produced)", idx, len(new_vids),
+                        meta.video_id)
+            continue
           non_skipped = [v for v in vlms if not v.get("skipped")]
-          if non_skipped and all("error" in v for v in non_skipped):
+          vlm_errors = sum(1 for v in non_skipped if "error" in v)
+          if vlm_errors > 0:
             failed_vids += 1
             log.warning(
-                "[%d/%d] Skipping %s (VLM failed on all segments)",
+                "[%d/%d] Skipping %s (VLM failed on %d/%d segments; succeeded segments cached)",
                 idx,
                 len(new_vids),
                 meta.video_id,
+                vlm_errors,
+                len(non_skipped),
             )
             continue
           sids = upsert_video_and_segments(conn, meta, segs, vlms)
@@ -261,7 +274,7 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
           new_segs += len(sids)
           embedded_segs += v_emb["embedded"]
           ingested_vids += 1
-          if v_emb["failed"] == 0:
+          if v_emb["failed"] == 0 and is_video_fully_indexed(conn, meta.video_id):
             seed_download_archive(db_path=db_path)
             if _remove_video_media_files(meta.path):
               deleted_vids += 1
@@ -276,6 +289,8 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
               meta.clean_title[:50],
           )
         except Exception as e:
+          with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
           failed_vids += 1
           log.error("[%d/%d] Failed ingesting %s: %s", idx, len(new_vids), meta.video_id, e)
   finally:
@@ -285,26 +300,16 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
   tail_emb = embed_pending_segments(db_path, omnievie_url=services.omnievie_url, force=False)
   embedded_segs += tail_emb["embedded"]
   if tail_emb["failed"] == 0:
-    seed_download_archive(db_path=db_path)
-    conn_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
-    try:
-      fully_embedded_vids = {
-          str(r[0]) for r in conn_ro.execute("""
-              SELECT v.video_id
-              FROM videos v
-              JOIN segments s ON s.video_id = v.video_id
-              GROUP BY v.video_id
-              HAVING count(*) = sum(
-                  CASE WHEN EXISTS (SELECT 1 FROM evie_records e WHERE e.seg_id = s.seg_id)
-                  THEN 1 ELSE 0 END
-              )
-              """).fetchall()
-      }
-    finally:
-      conn_ro.close()
-    for vid, _, _, path in list(iter_completed_video_files()):
-      if vid in fully_embedded_vids and _remove_video_media_files(path):
-        deleted_vids += 1
+    on_disk = list(iter_completed_video_files())
+    if on_disk:
+      seed_download_archive(db_path=db_path)
+      conn_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+      try:
+        for vid, _, _, path in on_disk:
+          if is_video_fully_indexed(conn_ro, vid) and _remove_video_media_files(path):
+            deleted_vids += 1
+      finally:
+        conn_ro.close()
 
   return {
       "new_videos": ingested_vids,

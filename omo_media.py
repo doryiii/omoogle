@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -41,6 +42,8 @@ SHOWINFO_PTS_RE = re.compile(
 
 MAX_DURATION_S = 86400.0  # 24h sanity ceiling against corrupt container headers
 MAX_FRAME_BYTES = 10_000_000
+
+log = logging.getLogger("omo_media")
 
 # Unicode fullwidth punctuation yt-dlp uses in restricted filenames
 FULLWIDTH_MAP = str.maketrans({
@@ -242,6 +245,35 @@ def probe_duration(path: Path) -> float:
   return dur if (0.0 < dur <= MAX_DURATION_S) else 0.0
 
 
+def has_media_stream(path: Path, stream_selector: str) -> bool:
+  """Returns True if `ffprobe` finds at least one stream matching `stream_selector` ('a' or 'v')."""
+  try:
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            stream_selector,
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            "-i",
+            f"file:{path.resolve()}",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+  except (subprocess.TimeoutExpired, OSError):
+    return False
+  return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
 def load_info_json(video_path: Path) -> dict:
   info_path = video_path.with_suffix(".info.json")
   if info_path.exists() and not info_path.is_symlink() and info_path.is_file():
@@ -344,6 +376,16 @@ def transcribe_video(
     except Exception:
       pass
 
+  if not has_media_stream(meta.path, "a"):
+    empty_asr = {
+        "video_id": meta.video_id,
+        "duration": round(meta.duration_s, 2),
+        "text": "",
+        "words": [],
+    }
+    atomic_write_text(cache_file, json.dumps(empty_asr, ensure_ascii=False))
+    return empty_asr
+
   num_chunks = max(1, math.ceil(meta.duration_s / chunk_sec))
   all_words: list[dict] = []
   all_texts: list[str] = []
@@ -380,7 +422,11 @@ def transcribe_video(
           timeout=180,
           check=False,
       )
-      if proc.returncode != 0 or len(proc.stdout) < 200:
+      if proc.returncode != 0:
+        err_tail = proc.stderr.decode("utf-8", errors="replace").strip()[-200:]
+        raise RuntimeError(f"ffmpeg audio extraction failed for {meta.video_id} chunk {c_idx} "
+                           f"(rc={proc.returncode}): {err_tail}")
+      if len(proc.stdout) < 200:
         continue
 
       resp = sess.post(
@@ -476,19 +522,31 @@ def extract_deduped_keyframes(
 ) -> list[dict]:
   vid_dir = frames_root / meta.video_id
   manifest_path = vid_dir / "manifest.json"
+  has_video = has_media_stream(meta.path, "v")
   if not force and manifest_path.exists():
     try:
       data = json.loads(manifest_path.read_text(encoding="utf-8"))
-      if (isinstance(data, list) and data and all(
+      if isinstance(data, list) and (bool(data) or not has_video) and all(
           isinstance(item, dict) and isinstance(item.get("file"), str) and Path(item["file"]).name
           == item["file"] and resolve_safe_frame_path(vid_dir /
                                                       item["file"], frames_root) is not None
-          for item in data)):
+          for item in data):
         return data
     except Exception:
       pass
 
   vid_dir.mkdir(parents=True, exist_ok=True)
+  if force:
+    for old_jpg in vid_dir.glob("kf_*.jpg"):
+      try:
+        if not old_jpg.is_symlink():
+          old_jpg.unlink()
+      except OSError:
+        pass
+
+  if not has_video:
+    atomic_write_text(manifest_path, "[]")
+    return []
 
   if meta.kind == "short":
     hamming_thresh = 6
@@ -542,9 +600,17 @@ def extract_deduped_keyframes(
       pts_times = [
           pts_by_n.get(idx, round(float(idx * min_gap), 2)) for idx in range(len(raw_files))
       ]
-      if not raw_files:
+      if proc.returncode != 0 or not raw_files:
+        if proc.returncode != 0:
+          log.warning(
+              "Keyframe pass failed for %s (rc=%d); falling back to uniform fps",
+              meta.video_id,
+              proc.returncode,
+          )
+        for stale_rf in raw_files:
+          stale_rf.unlink(missing_ok=True)
         fps = 0.25
-        subprocess.run(
+        fb_proc = subprocess.run(
             [
                 "ffmpeg",
                 "-nostdin",
@@ -560,14 +626,20 @@ def extract_deduped_keyframes(
             ],
             cwd=str(tmp_path),
             stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
             timeout=900,
             check=False,
         )
+        if fb_proc.returncode != 0:
+          raise RuntimeError(f"ffmpeg fallback keyframe extraction failed for {meta.video_id} "
+                             f"(rc={fb_proc.returncode}): {fb_proc.stderr.strip()[-200:]}")
         raw_files = sorted(tmp_path.glob("raw_*.jpg"))
         pts_times = [round((idx + 0.5) / fps, 2) for idx in range(len(raw_files))]
     else:
       fps = 1.5 if meta.kind == "short" else 1.0
-      subprocess.run(
+      proc = subprocess.run(
           [
               "ffmpeg",
               "-nostdin",
@@ -583,9 +655,15 @@ def extract_deduped_keyframes(
           ],
           cwd=str(tmp_path),
           stdin=subprocess.DEVNULL,
+          capture_output=True,
+          text=True,
+          errors="replace",
           timeout=600,
           check=False,
       )
+      if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg keyframe extraction failed for {meta.video_id} "
+                           f"(rc={proc.returncode}): {proc.stderr.strip()[-200:]}")
       raw_files = sorted(tmp_path.glob("raw_*.jpg"))
       pts_times = [round(idx / fps, 2) for idx in range(len(raw_files))]
 
@@ -618,6 +696,8 @@ def extract_deduped_keyframes(
       except Exception:
         continue
 
+  if not kept:
+    raise RuntimeError(f"No valid keyframes extracted for {meta.video_id}")
   atomic_write_text(manifest_path, json.dumps(kept, indent=2))
   return kept
 
@@ -776,6 +856,8 @@ def build_video_segments(
 
   if not raw_windows:
     _emit_silent_span(0.0, meta.duration_s)
+  if not raw_windows:
+    raw_windows.append((0.0, round(min(meta.duration_s, VOD_SILENCE_STEP), 2), []))
 
   max_kfs = 8 if meta.kind == "stream" else 10
   segments: list[dict] = []
