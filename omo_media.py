@@ -36,6 +36,8 @@ FILENAME_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})\s*-\s*(?P<title>.+?)\s*\[(?P<id>[A-Za-z0-9_-]{11})\]$")
 HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]+)")
 PTS_TIME_RE = re.compile(r"pts_time:([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+SHOWINFO_PTS_RE = re.compile(
+    r"\bn:\s*(?P<n>\d+)\b[^\n]*?\bpts_time:(?P<t>[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|NOPTS)")
 
 MAX_DURATION_S = 86400.0  # 24h sanity ceiling against corrupt container headers
 MAX_FRAME_BYTES = 10_000_000
@@ -457,6 +459,16 @@ def hamming64(a: int, b: int) -> int:
   return (a ^ b).bit_count()
 
 
+def _parse_showinfo_pts(stderr_text: str) -> dict[int, float]:
+  """Maps showinfo frame index `n` -> `pts_time` so `NOPTS` frames never shift later indices."""
+  pts_by_n: dict[int, float] = {}
+  for m in SHOWINFO_PTS_RE.finditer(stderr_text):
+    t_str = m.group("t")
+    if t_str != "NOPTS":
+      pts_by_n[int(m.group("n"))] = _num_or(t_str, 0.0)
+  return pts_by_n
+
+
 def extract_deduped_keyframes(
     meta: VideoMeta,
     frames_root: Path = FRAMES_ROOT,
@@ -496,7 +508,7 @@ def extract_deduped_keyframes(
 
   with tempfile.TemporaryDirectory() as tmpdir:
     tmp_path = Path(tmpdir)
-    out_pattern = str(tmp_path / "raw_%06d.jpg")
+    out_pattern = "raw_%06d.jpg"
 
     if meta.kind == "stream":
       cmd = [
@@ -509,7 +521,7 @@ def extract_deduped_keyframes(
           input_uri,
           "-vf",
           "scale='min(640,iw)':-2,showinfo",
-          "-vsync",
+          "-fps_mode",
           "vfr",
           "-q:v",
           "4",
@@ -517,6 +529,7 @@ def extract_deduped_keyframes(
       ]
       proc = subprocess.run(
           cmd,
+          cwd=str(tmp_path),
           stdin=subprocess.DEVNULL,
           capture_output=True,
           text=True,
@@ -524,8 +537,11 @@ def extract_deduped_keyframes(
           timeout=900,
           check=False,
       )
-      pts_times = [_num_or(m, 0.0) for m in PTS_TIME_RE.findall(proc.stderr)]
+      pts_by_n = _parse_showinfo_pts(proc.stderr)
       raw_files = sorted(tmp_path.glob("raw_*.jpg"))
+      pts_times = [
+          pts_by_n.get(idx, round(float(idx * min_gap), 2)) for idx in range(len(raw_files))
+      ]
       if not raw_files:
         fps = 0.25
         subprocess.run(
@@ -542,6 +558,7 @@ def extract_deduped_keyframes(
                 "4",
                 out_pattern,
             ],
+            cwd=str(tmp_path),
             stdin=subprocess.DEVNULL,
             timeout=900,
             check=False,
@@ -564,6 +581,7 @@ def extract_deduped_keyframes(
               "4",
               out_pattern,
           ],
+          cwd=str(tmp_path),
           stdin=subprocess.DEVNULL,
           timeout=600,
           check=False,

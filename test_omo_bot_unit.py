@@ -8,6 +8,7 @@ and minimal-permission /omo Discord bot formatting.
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -41,8 +42,10 @@ from omo_media import (
     PTS_TIME_RE,
     ServiceConfig,
     VideoMeta,
+    _parse_showinfo_pts,
     build_video_segments,
     compute_dhash64,
+    extract_deduped_keyframes,
     format_hhmmss,
     hamming64,
     normalize_title,
@@ -68,6 +71,52 @@ class TestOmoMediaAndBot(unittest.TestCase):
     self.assertAlmostEqual(matches[0], -0.023)
     self.assertAlmostEqual(matches[1], 1.25e-4)
     self.assertAlmostEqual(matches[2], 142.85)
+
+    # NOPTS on frame n=1 must not shift frame n=2 onto index 1
+    showinfo_log = ("[Parsed_showinfo_1 @ 0x1] n:   0 pts:      0 pts_time:0\n"
+                    "[Parsed_showinfo_1 @ 0x1] n:   1 pts:  NOPTS pts_time:NOPTS\n"
+                    "[Parsed_showinfo_1 @ 0x1] n:   2 pts:   3600 pts_time:3.6\n")
+    pts_map = _parse_showinfo_pts(showinfo_log)
+    self.assertEqual(pts_map, {0: 0.0, 2: 3.6})
+
+  def test_extract_deduped_keyframes_stream_fps_mode_vfr(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tpath = Path(tmp)
+      vid_p = tpath / "stream [vtPOAjYtm0w].mp4"
+      subprocess.run(
+          [
+              "ffmpeg",
+              "-v",
+              "error",
+              "-f",
+              "lavfi",
+              "-i",
+              "testsrc=duration=4.2:size=128x96:rate=10",
+              "-g",
+              "36",
+              "-sc_threshold",
+              "0",
+              "-pix_fmt",
+              "yuv420p",
+              str(vid_p),
+          ],
+          check=True,
+      )
+      meta = VideoMeta(
+          video_id="vtPOAjYtm0w",
+          path=vid_p,
+          upload_date="2026-08-08",
+          raw_title="Stream Test",
+          clean_title="Stream Test",
+          hashtags=[],
+          kind="stream",
+          duration_s=4.2,
+      )
+      kfs = extract_deduped_keyframes(meta, frames_root=tpath / "frames")
+      self.assertGreaterEqual(len(kfs), 1)
+      # Fast -skip_frame nokey + -fps_mode vfr captures keyframe n=0 at t=0.0
+      # (whereas the broken -vsync vfr fallback produced t=2.0 via (0 + 0.5) / 0.25)
+      self.assertAlmostEqual(kfs[0]["t"], 0.0, places=1)
 
   def test_probe_duration_file_protocol_on_special_filenames(self):
     with tempfile.TemporaryDirectory() as tmp:
