@@ -10,6 +10,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,7 +49,7 @@ from omo_media import (
     resolve_safe_frame_path,
     VIDS_ROOT,
 )
-from sync_channel import seed_download_archive
+from sync_channel import _remove_video_media_files, seed_download_archive
 
 
 class TestOmoMediaAndBot(unittest.TestCase):
@@ -68,15 +69,15 @@ class TestOmoMediaAndBot(unittest.TestCase):
     self.assertAlmostEqual(matches[2], 142.85)
 
   def test_probe_duration_file_protocol_on_special_filenames(self):
-    shorts_dir = VIDS_ROOT / "shorts"
-    if not shorts_dir.exists():
-      self.skipTest("vids/shorts not present")
-    sample = next(shorts_dir.glob("*#*.webm"), None)
-    if sample is None:
-      self.skipTest("no #hashtag short sample")
-    dur = probe_duration(sample)
-    self.assertGreater(dur, 5.0)
-    self.assertLess(dur, 300.0)
+    with tempfile.TemporaryDirectory() as tmp:
+      sample = Path(tmp) / "-dash:colon #hashtag [vtPOAjYtm0w].wav"
+      with wave.open(str(sample), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 12000)  # 1.5s
+      dur = probe_duration(sample)
+      self.assertAlmostEqual(dur, 1.5, places=1)
 
   def test_resolve_safe_frame_path_blocks_traversal_and_non_jpeg(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -307,13 +308,33 @@ class TestOmoMediaAndBot(unittest.TestCase):
       arch = root / "download_archive.txt"
       # Pre-seed without trailing newline
       arch.write_text("youtube 11111111111", encoding="utf-8")
-      (root / "shorts" / "2025-05-22 - Test Short [vtPOAjYtm0w].webm").write_bytes(b"123")
+      sample_vid = root / "shorts" / "2025-05-22 - Test Short [vtPOAjYtm0w].webm"
+      sample_info = sample_vid.with_suffix(".info.json")
+      sample_vid.write_bytes(b"123")
+      sample_info.write_text("{}", encoding="utf-8")
       (root / "vids" / "2026-08-08 - Incomplete [dLuJDxs-rIU].f299.mp4.part").write_bytes(b"123")
       added = seed_download_archive(root, arch)
       self.assertEqual(added, 1)
       lines = arch.read_text(encoding="utf-8").splitlines()
       self.assertEqual(lines, ["youtube 11111111111", "youtube vtPOAjYtm0w"])
       self.assertEqual(seed_download_archive(root, arch), 0)
+
+      # _remove_video_media_files removes video + .info.json, never download_archive.txt
+      self.assertTrue(_remove_video_media_files(sample_vid, vids_root=root))
+      self.assertFalse(sample_vid.exists())
+      self.assertFalse(sample_info.exists())
+      self.assertFalse(_remove_video_media_files(arch, vids_root=root))
+      self.assertTrue(arch.exists())
+
+      # DB-backed archive seeding records indexed videos even after raw files are deleted
+      tmp_db = root / "mini.db"
+      conn = sqlite3.connect(str(tmp_db))
+      ensure_omo_schema(conn)
+      conn.execute("INSERT INTO videos (video_id) VALUES ('WRviGXwe65I')")
+      conn.commit()
+      conn.close()
+      self.assertEqual(seed_download_archive(root, arch, db_path=tmp_db), 1)
+      self.assertIn("youtube WRviGXwe65I", arch.read_text(encoding="utf-8").splitlines())
 
   def test_discord_markdown_masked_link_and_url_defang_security(self):
     self.assertEqual(SYNC_INTERVAL_HOURS, 12.0)

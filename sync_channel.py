@@ -18,6 +18,7 @@ import discord.utils
 
 from omo_index import embed_pending_segments, ensure_omo_schema, upsert_video_and_segments
 from omo_media import (
+    VALID_YT_ID_RE,
     VIDS_ROOT,
     WORKSPACE_DIR,
     ServiceConfig,
@@ -89,8 +90,32 @@ def acquire_sync_flock(lock_path: Path = SYNC_LOCK_FILE, blocking: bool = True):
     f.close()
 
 
-def seed_download_archive(vids_root: Path = VIDS_ROOT, archive_file: Path = ARCHIVE_FILE) -> int:
-  """Ensures every completed [VIDEO_ID] on disk is recorded cleanly in download_archive.txt."""
+def _remove_video_media_files(video_path: Path, vids_root: Path = VIDS_ROOT) -> bool:
+  """Deletes a raw video file (and companion .info.json) confined inside vids_root."""
+  removed = False
+  root_resolved = vids_root.resolve()
+  for target in (video_path, video_path.with_suffix(".info.json")):
+    try:
+      if target.is_symlink() or not target.exists() or not target.is_file():
+        continue
+      resolved = target.resolve()
+      if not resolved.is_relative_to(root_resolved):
+        continue
+      if resolved.name == ARCHIVE_FILE.name:
+        continue
+      resolved.unlink()
+      removed = removed or (target == video_path)
+    except OSError as e:
+      log.warning("Failed removing %s: %s", target, e)
+  return removed
+
+
+def seed_download_archive(
+    vids_root: Path = VIDS_ROOT,
+    archive_file: Path = ARCHIVE_FILE,
+    db_path: Path | None = None,
+) -> int:
+  """Records every completed [VIDEO_ID] on disk and in db_path into download_archive.txt."""
   vids_root.mkdir(parents=True, exist_ok=True)
   ordered_lines: list[str] = []
   existing_set: set[str] = set()
@@ -102,8 +127,20 @@ def seed_download_archive(vids_root: Path = VIDS_ROOT, archive_file: Path = ARCH
         existing_set.add(ln)
         ordered_lines.append(ln)
 
+  candidate_ids: list[str] = [vid for vid, _, _, _ in iter_completed_video_files(vids_root)]
+  if db_path is not None and db_path.exists() and db_path.stat().st_size > 0:
+    try:
+      conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+      try:
+        rows = conn.execute("SELECT video_id FROM videos ORDER BY rowid ASC").fetchall()
+        candidate_ids.extend(str(r[0]) for r in rows if VALID_YT_ID_RE.match(str(r[0] or "")))
+      finally:
+        conn.close()
+    except sqlite3.Error:
+      pass
+
   added = 0
-  for vid, _, _, _ in iter_completed_video_files(vids_root):
+  for vid in candidate_ids:
     entry = f"youtube {vid}"
     if entry not in existing_set:
       existing_set.add(entry)
@@ -118,14 +155,15 @@ def seed_download_archive(vids_root: Path = VIDS_ROOT, archive_file: Path = ARCH
 def download_new_channel_videos(
     vids_root: Path = VIDS_ROOT,
     archive_file: Path = ARCHIVE_FILE,
+    db_path: Path | None = DEFAULT_PROD_DB,
     rate_limit: str = "8M",
 ) -> dict[str, int]:
   """Checks /shorts, /videos, and /streams for any uploads not yet in download_archive.txt."""
-  seeded = seed_download_archive(vids_root, archive_file)
+  seeded = seed_download_archive(vids_root, archive_file, db_path=db_path)
   if seeded:
     log.info("Seeded %d videos into %s", seeded, archive_file)
 
-  videos_dir = (vids_root / "videos") if (vids_root / "videos").exists() else (vids_root / "vids")
+  videos_dir = (vids_root / "vids") if (vids_root / "vids").exists() else (vids_root / "videos")
   streams_dir = (vids_root / "streams") if (vids_root / "streams").exists() else videos_dir
 
   tabs = [
@@ -170,18 +208,19 @@ def download_new_channel_videos(
       log.warning("yt-dlp timed out on %s", tab_name)
       rc_by_tab[tab_name] = -1
 
-  seed_download_archive(vids_root, archive_file)
+  seed_download_archive(vids_root, archive_file, db_path=db_path)
   return rc_by_tab
 
 
 def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD_DB) -> dict:
-  """Ingests completed videos on disk not yet in db_path and embeds each video immediately."""
+  """Ingests completed videos on disk not yet in db_path, embeds them, and removes raw media."""
   conn = sqlite3.connect(str(db_path), timeout=30.0)
   t0 = time.time()
   new_segs = 0
   ingested_vids = 0
   failed_vids = 0
   embedded_segs = 0
+  deleted_vids = 0
   try:
     ensure_omo_schema(conn)
     indexed_vids = {r[0] for r in conn.execute("SELECT video_id FROM videos").fetchall()}
@@ -213,6 +252,10 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
           new_segs += len(sids)
           embedded_segs += v_emb["embedded"]
           ingested_vids += 1
+          if v_emb["failed"] == 0:
+            seed_download_archive(db_path=db_path)
+            if _remove_video_media_files(meta.path):
+              deleted_vids += 1
           log.info(
               "[%d/%d] %s %s -> %d segments (%d embedded) (%s)",
               idx,
@@ -232,11 +275,34 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
   # Catch up any previously ingested segments left un-embedded by an interrupted run
   tail_emb = embed_pending_segments(db_path, omnievie_url=services.omnievie_url, force=False)
   embedded_segs += tail_emb["embedded"]
+  if tail_emb["failed"] == 0:
+    seed_download_archive(db_path=db_path)
+    conn_ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
+      fully_embedded_vids = {
+          str(r[0]) for r in conn_ro.execute("""
+              SELECT v.video_id
+              FROM videos v
+              JOIN segments s ON s.video_id = v.video_id
+              GROUP BY v.video_id
+              HAVING count(*) = sum(
+                  CASE WHEN EXISTS (SELECT 1 FROM evie_records e WHERE e.seg_id = s.seg_id)
+                  THEN 1 ELSE 0 END
+              )
+              """).fetchall()
+      }
+    finally:
+      conn_ro.close()
+    for vid, _, _, path in list(iter_completed_video_files()):
+      if vid in fully_embedded_vids and _remove_video_media_files(path):
+        deleted_vids += 1
+
   return {
       "new_videos": ingested_vids,
       "failed_videos": failed_vids,
       "new_segments": new_segs,
       "embedded_segments": embedded_segs,
+      "deleted_videos": deleted_vids,
       "elapsed_s": round(time.time() - t0, 2),
   }
 
@@ -250,7 +316,7 @@ def run_sync_cycle(
     if not acquired:
       log.info("Sync already running; skipping")
       return {"skipped_locked": True, "new_videos": 0, "embedded_segments": 0}
-    download_new_channel_videos()
+    download_new_channel_videos(db_path=db_path)
     return index_unindexed_videos(services=services, db_path=db_path)
 
 

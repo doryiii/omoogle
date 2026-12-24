@@ -239,9 +239,6 @@ def classify_video_kind(path: Path, duration_s: float, clean_title: str, info: d
     return "short"
   if parent == "streams":
     return "stream"
-  if parent == "videos":
-    return "video"
-  # Fallback while vids/vids holds both edited videos and streams
   live_status = str(info.get("live_status") or "")
   if live_status == "was_live" or info.get("was_live") is True:
     return "stream"
