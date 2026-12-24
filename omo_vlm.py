@@ -8,8 +8,9 @@ import concurrent.futures
 import json
 import logging
 import re
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -32,6 +33,13 @@ from omo_media import (
 
 log = logging.getLogger("omo_vlm")
 
+EXPECTED_VLM_KEYS = frozenset({
+    "on_screen_text",
+    "visual_props",
+    "topic_summary",
+    "search_queries",
+})
+
 SEGMENT_VLM_SYSTEM_PROMPT = (
     f"You are indexing video segments from {VLM_CHANNEL_DESCRIPTION} for semantic search.\n"
     "You receive a timestamped keyframe contact sheet and the rough ASR audio transcript for "
@@ -45,29 +53,44 @@ SEGMENT_VLM_SYSTEM_PROMPT = (
     "}")
 
 
-def _parse_json_obj(raw: str) -> dict:
-  # Strip any <think>...</think> blocks or markdown fences before scanning for a JSON dict
-  text = re.sub(r"<think>.*?</think>", "", str(raw or ""), flags=re.DOTALL).strip()
+def _extract_content_text(raw: Any) -> str:
+  if isinstance(raw, list):
+    parts = []
+    for item in raw:
+      if isinstance(item, dict):
+        if item.get("text"):
+          parts.append(str(item["text"]))
+      elif item is not None:
+        parts.append(str(item))
+    return "\n".join(parts)
+  return str(raw or "")
+
+
+def _parse_json_obj(raw: Any) -> dict:
+  """Extracts the best-matching VLM schema JSON dict, ignoring `<think>` blocks and stray dicts."""
+  text = re.sub(r"<think>.*?</think>", "", _extract_content_text(raw), flags=re.DOTALL).strip()
   if text.startswith("```"):
     text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
 
   decoder = json.JSONDecoder()
+  best_obj: Optional[dict] = None
+  best_overlap = 0
   for m in re.finditer(r"\{", text):
     try:
       obj, _ = decoder.raw_decode(text[m.start():])
-      if isinstance(obj, dict):
-        return obj
     except json.JSONDecodeError:
       continue
+    if not isinstance(obj, dict):
+      continue
+    overlap = len(EXPECTED_VLM_KEYS.intersection(obj.keys()))
+    if overlap > 0 and overlap >= best_overlap:
+      best_obj = obj
+      best_overlap = overlap
 
-  start = text.find("{")
-  end = text.rfind("}")
-  if start != -1 and end != -1 and end > start:
-    obj = json.loads(text[start:end + 1])
-    if isinstance(obj, dict):
-      return obj
-  raise ValueError("No valid JSON object found in VLM response")
+  if best_obj is not None:
+    return best_obj
+  raise ValueError("No valid VLM schema JSON object found in response")
 
 
 def should_analyze_segment_with_vlm(meta: VideoMeta, seg: dict) -> bool:
@@ -91,6 +114,7 @@ def analyze_segment_vlm(
     cache_root: Path = CACHE_ROOT / "vlm",
     force: bool = False,
     session: Optional[requests.Session] = None,
+    retry_delay_s: float = 1.5,
 ) -> dict:
   api_url = normalize_http_endpoint(vlm_url, "--vlm-url", "/v1/chat/completions")
   model_name = (vlm_model or "").strip()
@@ -104,7 +128,8 @@ def analyze_segment_vlm(
   if not force and cache_file.exists():
     try:
       cached = json.loads(cache_file.read_text(encoding="utf-8"))
-      if isinstance(cached, dict) and "error" not in cached:
+      if (isinstance(cached, dict) and "error" not in cached and
+          (cached.get("skipped") is True or EXPECTED_VLM_KEYS.issubset(cached.keys()))):
         return cached
     except Exception:
       pass
@@ -122,34 +147,33 @@ def analyze_segment_vlm(
 
   last_err = None
   http = session or requests
+  include_template_kwargs = True
+
+  sheet_bytes = build_contact_sheet_jpeg(seg.get("keyframes") or [], max_panels=6)
+  b64 = base64.b64encode(sheet_bytes).decode("ascii")
+  span_str = f"{format_hhmmss(seg['start_s'])} - {format_hhmmss(seg['end_s'])}"
+  user_lines = [
+      f"Video Title: {meta.clean_title}",
+      f"Video Type: {meta.kind} ({span_str})",
+  ]
+  if meta.hashtags:
+    user_lines.append(f"Hashtags: {' '.join('#' + h for h in meta.hashtags)}")
+  if seg.get("chapter"):
+    user_lines.append(f"Chapter: {seg['chapter']}")
+  tr = (seg.get("transcript") or "").strip()
+  user_lines.append(f"ASR Transcript: {tr if tr else '(no speech / music or gameplay only)'}")
 
   for attempt in range(2):
+    if attempt > 0 and retry_delay_s > 0.0:
+      time.sleep(retry_delay_s)
     try:
-      sheet_bytes = build_contact_sheet_jpeg(seg.get("keyframes") or [], max_panels=6)
-      b64 = base64.b64encode(sheet_bytes).decode("ascii")
-
-      span_str = f"{format_hhmmss(seg['start_s'])} - {format_hhmmss(seg['end_s'])}"
-      user_lines = [
-          f"Video Title: {meta.clean_title}",
-          f"Video Type: {meta.kind} ({span_str})",
-      ]
-      if meta.hashtags:
-        user_lines.append(f"Hashtags: {' '.join('#' + h for h in meta.hashtags)}")
-      if seg.get("chapter"):
-        user_lines.append(f"Chapter: {seg['chapter']}")
-      tr = (seg.get("transcript") or "").strip()
-      user_lines.append(f"ASR Transcript: {tr if tr else '(no speech / music or gameplay only)'}")
-
-      payload = {
+      payload: dict[str, Any] = {
           "model":
               model_name,
           "temperature":
               0.15 if attempt == 0 else 0.3,
           "max_tokens":
               500 if attempt == 0 else 720,
-          "chat_template_kwargs": {
-              "enable_thinking": False
-          },
           "messages": [
               {
                   "role": "system",
@@ -173,8 +197,12 @@ def analyze_segment_vlm(
               },
           ],
       }
+      if include_template_kwargs:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
       r = http.post(api_url, json=payload, timeout=(5.0, 90.0))
+      if r.status_code == 400 and include_template_kwargs:
+        include_template_kwargs = False
       r.raise_for_status()
       content = r.json()["choices"][0]["message"].get("content") or ""
       obj = _parse_json_obj(content)

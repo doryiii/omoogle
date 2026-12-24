@@ -57,6 +57,11 @@ from omo_media import (
     resolve_safe_frame_path,
     VIDS_ROOT,
 )
+from omo_vlm import (
+    _parse_json_obj,
+    analyze_segment_vlm,
+    should_analyze_segment_with_vlm,
+)
 from sync_channel import (
     YTDLP_FILENAME_TEMPLATE,
     _remove_video_media_files,
@@ -966,6 +971,104 @@ class TestOmoMediaAndBot(unittest.TestCase):
     finally:
       for ext in ("", "-wal", "-shm"):
         Path(str(tmp_db) + ext).unlink(missing_ok=True)
+
+  def test_vlm_json_parsing_retry_and_openai_compat(self):
+    # Unclosed <think> with stray terminal JSON must be rejected rather than cached as empty VLM
+    with self.assertRaises(ValueError):
+      _parse_json_obj('<think>Terminal shows {"status": "ok"} while thinking...')
+
+    # Leading stray dict is skipped in favor of the VLM schema dict; list content is unpacked
+    parsed = _parse_json_obj([{
+        "type":
+            "text",
+        "text": ('<think>ignore {"bad": 1}</think>Note {"foo": "bar"} '
+                 '{"on_screen_text": "Arch", "visual_props": "ThinkPad", '
+                 '"topic_summary": "Install", "search_queries": ["arch thinkpad"]}'),
+    }])
+    self.assertEqual(parsed["on_screen_text"], "Arch")
+    self.assertEqual(parsed["search_queries"], ["arch thinkpad"])
+
+    stream_meta = VideoMeta(
+        video_id="aiVM3Q8tgxE",
+        path=Path("/tmp/s.mkv"),
+        upload_date="2025-12-10",
+        raw_title="Stream",
+        clean_title="Stream",
+        hashtags=[],
+        kind="stream",
+        duration_s=3600.0,
+    )
+    self.assertTrue(
+        should_analyze_segment_with_vlm(stream_meta, {
+            "seg_idx": 0,
+            "transcript": "",
+            "visual_novelty": 0
+        }))
+    self.assertFalse(
+        should_analyze_segment_with_vlm(stream_meta, {
+            "seg_idx": 2,
+            "transcript": "just two words",
+            "visual_novelty": 4
+        }))
+
+    # Strict OpenAI endpoint returning HTTP 400 on chat_template_kwargs succeeds on retry
+    calls: list[dict] = []
+
+    class FakeResp:
+
+      def __init__(self, status_code: int, body: dict):
+        self.status_code = status_code
+        self._body = body
+
+      def raise_for_status(self):
+        if self.status_code >= 400:
+          import requests
+
+          err = requests.HTTPError(f"HTTP {self.status_code}")
+          err.response = self
+          raise err
+
+      def json(self):
+        return self._body
+
+    class FakeSess:
+
+      def post(self, url, json=None, timeout=None):
+        calls.append(dict(json))
+        if "chat_template_kwargs" in json:
+          return FakeResp(400, {})
+        return FakeResp(
+            200,
+            {
+                "choices": [{
+                    "message": {
+                        "content": ('{"on_screen_text": "T480", "visual_props": "Laptop", '
+                                    '"topic_summary": "Mod", "search_queries": ["t480 mod"]}')
+                    }
+                }]
+            },
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      res = analyze_segment_vlm(
+          stream_meta,
+          {
+              "seg_idx": 0,
+              "start_s": 0.0,
+              "end_s": 30.0,
+              "transcript": "hi",
+              "keyframes": []
+          },
+          vlm_url="http://127.0.0.1:8090",
+          vlm_model="gemma-4",
+          cache_root=Path(tmp),
+          session=FakeSess(),
+          retry_delay_s=0.0,
+      )
+      self.assertEqual(len(calls), 2)
+      self.assertIn("chat_template_kwargs", calls[0])
+      self.assertNotIn("chat_template_kwargs", calls[1])
+      self.assertEqual(res["on_screen_text"], "T480")
 
 
 if __name__ == "__main__":
