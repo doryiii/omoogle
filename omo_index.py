@@ -92,7 +92,6 @@ BASE_STOPWORDS = frozenset({
     "talking",
     "about",
 })
-STOPWORDS = BASE_STOPWORDS | frozenset(w.lower() for w in CHANNEL_STOPWORDS)
 
 UNICODE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")
@@ -119,6 +118,19 @@ def _strip_combining_marks(token: str) -> str:
 def fold_diacritics(token: str) -> str:
   """Folds accented Latin words ('Blåhaj' -> 'blahaj', 'Pokémon' -> 'pokemon')."""
   return _strip_combining_marks(token.translate(LATIN_FOLD_MAP))
+
+
+def build_stopwords(extra_words=CHANNEL_STOPWORDS) -> frozenset[str]:
+  if isinstance(extra_words, (str, bytes)):
+    raise TypeError("CHANNEL_STOPWORDS must be an iterable of strings, not str")
+  folded_extra = {
+      variant for w in extra_words if str(w).strip()
+      for variant in (str(w).strip().lower(), fold_diacritics(str(w).strip()).lower())
+  }
+  return BASE_STOPWORDS | frozenset(folded_extra)
+
+
+STOPWORDS = build_stopwords()
 
 
 def extract_query_tokens(query_str: str, max_tokens: int = 24) -> list[str]:

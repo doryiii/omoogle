@@ -60,16 +60,25 @@ FULLWIDTH_MAP = str.maketrans({
 
 
 def normalize_http_endpoint(raw_url: str, flag_name: str, default_path: str = "") -> str:
-  """Validates an http(s) endpoint URL and fills default_path if only host:port was given."""
+  """Validates an http(s) endpoint URL and fills default_path if only host:port or /v1 was given."""
   val = (raw_url or "").strip()
   if not val:
     raise ValueError(f"{flag_name} must not be empty")
   parts = urllib.parse.urlsplit(val)
-  if parts.scheme not in ("http", "https") or not parts.netloc:
+  try:
+    port = parts.port
+  except ValueError as e:
+    raise ValueError(f"{flag_name} has an invalid port (got {raw_url!r})") from e
+  if parts.scheme not in ("http", "https") or not parts.hostname or (port is not None and
+                                                                     port <= 0):
     raise ValueError(f"{flag_name} must be a valid http:// or https:// URL (got {raw_url!r})")
-  if default_path and parts.path in ("", "/"):
+  if parts.query or parts.fragment:
+    raise ValueError(f"{flag_name} must not include query or fragment parameters (got {raw_url!r})")
+  clean_path = parts.path.rstrip("/")
+  if default_path and (clean_path == "" or
+                       (default_path.startswith("/v1/") and clean_path == "/v1")):
     return f"{parts.scheme}://{parts.netloc}{default_path}"
-  return val.rstrip("/") if not default_path else val
+  return f"{parts.scheme}://{parts.netloc}{clean_path}"
 
 
 @dataclass(frozen=True)
@@ -297,9 +306,10 @@ def classify_video_kind(path: Path, duration_s: float, clean_title: str, info: d
   if duration_s >= STREAM_DURATION_THRESHOLD_S:
     return "stream"
   tl = clean_title.lower()
-  if STREAM_TITLE_KEYWORDS and any(k in tl for k in STREAM_TITLE_KEYWORDS):
-    if duration_s >= STREAM_KEYWORD_MIN_DURATION_S:
-      return "stream"
+  if STREAM_TITLE_KEYWORDS and not isinstance(STREAM_TITLE_KEYWORDS, (str, bytes)):
+    if any(str(k).strip().lower() in tl for k in STREAM_TITLE_KEYWORDS if str(k).strip()):
+      if duration_s >= STREAM_KEYWORD_MIN_DURATION_S:
+        return "stream"
   return "video"
 
 
@@ -330,6 +340,7 @@ def discover_videos(vids_root: Path = VIDS_ROOT) -> list[VideoMeta]:
   for vid, upload_date, raw_title, p in iter_completed_video_files(vids_root):
     dur = probe_duration(p)
     if not (0.5 < dur <= MAX_DURATION_S):
+      log.warning("Skipping %s (invalid or out-of-range duration %.2fs)", p.name, dur)
       continue
     clean_title, hashtags = normalize_title(raw_title)
     info = load_info_json(p)

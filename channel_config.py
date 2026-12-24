@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import re
+import urllib.parse
+from collections.abc import Iterable
+
 # YouTube channel identity
 CHANNEL_NAME = "@omoimei"
 CHANNEL_URL = "https://www.youtube.com/@omoimei"
@@ -53,3 +57,59 @@ VLM_TOPIC_SUMMARY_INSTRUCTION = (
 VLM_SEARCH_QUERIES_INSTRUCTION = (
     "5 to 7 short, natural search phrases (2-5 words each) a viewer would type to find this "
     "exact clip or moment. Do NOT include 'omoimei' or 'vtuber'.")
+
+_CHANNEL_TAB_SUFFIXES = frozenset({
+    "videos",
+    "shorts",
+    "streams",
+    "featured",
+    "playlists",
+    "community",
+    "releases",
+    "podcasts",
+})
+_SLASH_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}\Z")
+
+
+def normalize_channel_url(raw_url: str) -> str:
+  """Strips query params and tab suffixes (/videos, /shorts, /streams) from a channel URL."""
+  val = (raw_url or "").strip()
+  parts = urllib.parse.urlsplit(val)
+  if parts.scheme not in ("http", "https") or not parts.hostname:
+    raise ValueError(f"CHANNEL_URL must be an http(s) URL (got {raw_url!r})")
+  segs = [s for s in parts.path.split("/") if s]
+  if len(segs) >= 2 and segs[-1].lower() in _CHANNEL_TAB_SUFFIXES:
+    segs = segs[:-1]
+  if not segs:
+    raise ValueError(f"CHANNEL_URL must include a channel path (got {raw_url!r})")
+  return f"{parts.scheme}://{parts.netloc}/{'/'.join(segs)}"
+
+
+def validate_channel_config(
+    *,
+    channel_url: str = CHANNEL_URL,
+    slash_name: str = SLASH_COMMAND_NAME,
+    slash_description: str = SLASH_COMMAND_DESCRIPTION,
+    stopwords: Iterable[str] = CHANNEL_STOPWORDS,
+    stream_keywords: Iterable[str] = STREAM_TITLE_KEYWORDS,
+) -> None:
+  normalize_channel_url(channel_url)
+  if not _SLASH_NAME_RE.match(slash_name or ""):
+    raise ValueError(
+        f"SLASH_COMMAND_NAME must be 1-32 lowercase [a-z0-9_-] chars (got {slash_name!r})")
+  desc = (slash_description or "").strip()
+  if not (1 <= len(desc) <= 100):
+    raise ValueError(f"SLASH_COMMAND_DESCRIPTION must be 1-100 chars (got len={len(desc)})")
+  for field_name, items in (
+      ("CHANNEL_STOPWORDS", stopwords),
+      ("STREAM_TITLE_KEYWORDS", stream_keywords),
+  ):
+    if isinstance(items, (str, bytes)) or not isinstance(items, Iterable):
+      raise TypeError(
+          f"{field_name} must be a set/tuple/list of strings, not {type(items).__name__}")
+    for entry in items:
+      if not isinstance(entry, str) or not entry.strip():
+        raise ValueError(f"{field_name} entries must be non-empty strings (got {entry!r})")
+
+
+validate_channel_config()

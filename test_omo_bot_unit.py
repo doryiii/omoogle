@@ -22,6 +22,7 @@ import discord
 import numpy as np
 from PIL import Image
 
+from channel_config import normalize_channel_url, validate_channel_config
 from omo_bot import (
     MAX_RESULTS_COUNT,
     OmoSearchBot,
@@ -34,6 +35,7 @@ from omo_bot import (
 )
 from omo_index import (
     OmoHybridSearchEngine,
+    build_stopwords,
     ensure_omo_schema,
     extract_query_tokens,
     is_video_fully_indexed,
@@ -50,6 +52,7 @@ from omo_media import (
     _parse_showinfo_pts,
     build_video_segments,
     compute_dhash64,
+    classify_video_kind,
     extract_deduped_keyframes,
     format_hhmmss,
     hamming64,
@@ -775,7 +778,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
     cfg2 = ServiceConfig(
         omnievie_url="https://evie.example.com:8443",
         crispasr_url="https://asr.example.com/custom/transcribe",
-        vlm_url="https://vlm.example.com/v1/chat/completions",
+        vlm_url="https://vlm.example.com/v1",
         vlm_model="Qwen3-VL",
     )
     self.assertEqual(cfg2.crispasr_url, "https://asr.example.com/custom/transcribe")
@@ -803,6 +806,18 @@ class TestOmoMediaAndBot(unittest.TestCase):
         },
         {
             "omnievie_url": "localhost:8092",
+            "crispasr_url": "http://a:1",
+            "vlm_url": "http://b:2",
+            "vlm_model": "m",
+        },
+        {
+            "omnievie_url": "http://:8092",
+            "crispasr_url": "http://a:1",
+            "vlm_url": "http://b:2",
+            "vlm_model": "m",
+        },
+        {
+            "omnievie_url": "http://localhost:abc",
             "crispasr_url": "http://a:1",
             "vlm_url": "http://b:2",
             "vlm_model": "m",
@@ -1451,6 +1466,33 @@ class TestOmoMediaAndBot(unittest.TestCase):
       finally:
         os.chmod(c1, 0o600)
         os.chmod(c2, 0o600)
+        self.assertTrue((tpath / "vids" / "streams").is_dir())
+
+  def test_channel_config_validation_url_normalization_and_stopword_folding(self):
+    self.assertEqual(
+        normalize_channel_url("https://www.youtube.com/@Creator/videos?si=abc123"),
+        "https://www.youtube.com/@Creator",
+    )
+    self.assertEqual(
+        normalize_channel_url("https://www.youtube.com/channel/UC12345/streams/"),
+        "https://www.youtube.com/channel/UC12345",
+    )
+    with self.assertRaises(ValueError):
+      validate_channel_config(slash_name="Bad Name!")
+    with self.assertRaises(ValueError):
+      validate_channel_config(slash_description="x" * 101)
+    with self.assertRaises(TypeError):
+      validate_channel_config(stream_keywords="livestream")
+
+    sw = build_stopwords(["Chloé"])
+    self.assertIn("chloé", sw)
+    self.assertIn("chloe", sw)
+
+    with patch("omo_media.STREAM_TITLE_KEYWORDS", ("Let's Play",)):
+      self.assertEqual(
+          classify_video_kind(Path("/tmp/videos/v.mp4"), 2000.0, "let's play pokemon", {}),
+          "stream",
+      )
 
 
 if __name__ == "__main__":

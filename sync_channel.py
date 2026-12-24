@@ -24,6 +24,7 @@ from channel_config import (
     CHANNEL_URL,
     DEFAULT_DB_FILENAME,
     SYNC_LOCK_FILENAME,
+    normalize_channel_url,
 )
 from omo_index import (
     embed_pending_segments,
@@ -48,7 +49,7 @@ from omo_media import (
 )
 from omo_vlm import analyze_video_segments_parallel
 
-CHANNEL_HANDLE = CHANNEL_URL.rstrip("/")
+CHANNEL_HANDLE = normalize_channel_url(CHANNEL_URL)
 ARCHIVE_FILE = VIDS_ROOT / "download_archive.txt"
 DEFAULT_PROD_DB = WORKSPACE_DIR / DEFAULT_DB_FILENAME
 SYNC_LOCK_FILE = WORKSPACE_DIR / SYNC_LOCK_FILENAME
@@ -152,8 +153,8 @@ def seed_download_archive(
         candidate_ids.extend(str(r[0]) for r in rows if VALID_YT_ID_RE.match(str(r[0] or "")))
       finally:
         conn.close()
-    except sqlite3.Error:
-      pass
+    except sqlite3.Error as e:
+      log.warning("Failed reading indexed video IDs from %s: %s", db_path, e)
 
   added = 0
   for vid in candidate_ids:
@@ -204,7 +205,7 @@ def download_new_channel_videos(
     log.info("Seeded %d videos into %s", seeded, archive_file)
 
   videos_dir = (vids_root / "vids") if (vids_root / "vids").exists() else (vids_root / "videos")
-  streams_dir = (vids_root / "streams") if (vids_root / "streams").exists() else videos_dir
+  streams_dir = vids_root / "streams"
 
   tabs = [
       ("shorts", f"{CHANNEL_HANDLE}/shorts", vids_root / "shorts"),

@@ -8,6 +8,8 @@
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.lock
 .omo_sync.lock
 
 # Secrets / credentials / local env
