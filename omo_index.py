@@ -247,6 +247,23 @@ def ensure_omo_schema(conn: sqlite3.Connection) -> None:
   conn.commit()
 
 
+def _format_fts_tuple(
+    seg_id: int,
+    title: str,
+    hashtags: str,
+    chapter: str,
+    tr: str,
+    ocr: str,
+    props: str,
+    summ: str,
+    sq: str,
+) -> tuple[int, str, str, str, str, str]:
+  hc = " ".join(x for x in [hashtags or "", chapter or ""] if x).strip()
+  op = "\n".join(x for x in [ocr or "", props or ""] if x).strip()
+  sq_txt = "\n".join(x for x in [summ or "", sq or ""] if x).strip()
+  return (int(seg_id), title or "", hc, tr or "", op, sq_txt)
+
+
 def rebuild_omo_fts(conn: sqlite3.Connection) -> None:
   cur = conn.cursor()
   cur.execute("DELETE FROM segments_fts_porter")
@@ -258,12 +275,7 @@ def rebuild_omo_fts(conn: sqlite3.Connection) -> None:
         JOIN videos v ON v.video_id = s.video_id
         ORDER BY s.seg_id ASC
         """).fetchall()
-  fts_rows = []
-  for seg_id, title, hashtags, chapter, tr, ocr, props, summ, sq in rows:
-    hc = " ".join(x for x in [hashtags or "", chapter or ""] if x).strip()
-    op = "\n".join(x for x in [ocr or "", props or ""] if x).strip()
-    sq_txt = "\n".join(x for x in [summ or "", sq or ""] if x).strip()
-    fts_rows.append((int(seg_id), title or "", hc, tr or "", op, sq_txt))
+  fts_rows = [_format_fts_tuple(*r) for r in rows]
   cur.executemany("INSERT INTO segments_fts_porter VALUES (?, ?, ?, ?, ?, ?)", fts_rows)
   cur.executemany("INSERT INTO segments_fts_trigram VALUES (?, ?, ?, ?, ?, ?)", fts_rows)
   conn.commit()
@@ -276,17 +288,22 @@ def upsert_video_and_segments(
     vlm_analyses: list[dict],
 ) -> list[int]:
   """
-    Atomically stores video metadata and segments, invalidating old evie_records
-    for updated segments and pruning orphaned trailing segments if count shrank.
+    Atomically stores video metadata, segments, and FTS5 rows, invalidating old
+    evie_records for updated segments and pruning orphaned trailing segments.
     """
   cur = conn.cursor()
   now_ts = int(time.time())
+  hashtags_str = " ".join(meta.hashtags)
 
-  # Clear stale vectors for this video and prune any orphaned trailing segments
-  cur.execute(
-      "DELETE FROM evie_records WHERE seg_id IN (SELECT seg_id FROM segments WHERE video_id = ?)",
-      (meta.video_id,),
-  )
+  old_sids = [
+      int(r[0]) for r in cur.execute("SELECT seg_id FROM segments WHERE video_id = ?", (
+          meta.video_id,)).fetchall()
+  ]
+  if old_sids:
+    ph = ",".join("?" * len(old_sids))
+    cur.execute(f"DELETE FROM evie_records WHERE seg_id IN ({ph})", old_sids)
+    cur.execute(f"DELETE FROM segments_fts_porter WHERE seg_id IN ({ph})", old_sids)
+    cur.execute(f"DELETE FROM segments_fts_trigram WHERE seg_id IN ({ph})", old_sids)
   cur.execute(
       "DELETE FROM segments WHERE video_id = ? AND seg_idx >= ?",
       (meta.video_id, len(segments)),
@@ -303,7 +320,7 @@ def upsert_video_and_segments(
           meta.upload_date,
           meta.clean_title,
           meta.raw_title,
-          " ".join(meta.hashtags),
+          hashtags_str,
           meta.kind,
           round(meta.duration_s, 2),
           str(meta.path),
@@ -312,6 +329,7 @@ def upsert_video_and_segments(
   )
 
   seg_ids: list[int] = []
+  fts_rows: list[tuple[int, str, str, str, str, str]] = []
   for seg, vlm in zip(segments, vlm_analyses):
     sq = vlm.get("search_queries") or []
     sq_str = "; ".join(sq) if isinstance(sq, list) else str(sq)
@@ -324,6 +342,12 @@ def upsert_video_and_segments(
             "abs_path": str(safe_p),
             "novelty": int(kf.get("novelty", 0)),
         })
+
+    ch_str = seg.get("chapter") or ""
+    tr_str = seg.get("transcript") or ""
+    ocr_str = vlm.get("on_screen_text") or ""
+    props_str = vlm.get("visual_props") or ""
+    summ_str = vlm.get("topic_summary") or ""
 
     cur.execute(
         """
@@ -348,13 +372,13 @@ def upsert_video_and_segments(
             int(seg["seg_idx"]),
             float(seg["start_s"]),
             float(seg["end_s"]),
-            seg.get("chapter") or "",
-            seg.get("transcript") or "",
+            ch_str,
+            tr_str,
             json.dumps(seg.get("words") or [], ensure_ascii=False),
             json.dumps(kfs_compact, ensure_ascii=False),
-            vlm.get("on_screen_text") or "",
-            vlm.get("visual_props") or "",
-            vlm.get("topic_summary") or "",
+            ocr_str,
+            props_str,
+            summ_str,
             sq_str,
         ),
     )
@@ -362,7 +386,23 @@ def upsert_video_and_segments(
         "SELECT seg_id FROM segments WHERE video_id = ? AND seg_idx = ?",
         (meta.video_id, int(seg["seg_idx"])),
     ).fetchone()
-    seg_ids.append(int(row[0]))
+    sid = int(row[0])
+    seg_ids.append(sid)
+    fts_rows.append(
+        _format_fts_tuple(
+            sid,
+            meta.clean_title,
+            hashtags_str,
+            ch_str,
+            tr_str,
+            ocr_str,
+            props_str,
+            summ_str,
+            sq_str,
+        ))
+  if fts_rows:
+    cur.executemany("INSERT INTO segments_fts_porter VALUES (?, ?, ?, ?, ?, ?)", fts_rows)
+    cur.executemany("INSERT INTO segments_fts_trigram VALUES (?, ?, ?, ?, ?, ?)", fts_rows)
   conn.commit()
   return seg_ids
 
@@ -497,7 +537,12 @@ class OmniEVIEClient:
 # ---------------------------------------------------------------------------
 
 
-def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False) -> dict:
+def embed_pending_segments(
+    db_path: Path,
+    omnievie_url: str,
+    force: bool = False,
+    video_id: Optional[str] = None,
+) -> dict:
   conn = sqlite3.connect(str(db_path), timeout=30.0)
   conn.row_factory = sqlite3.Row
   client_evie = OmniEVIEClient(omnievie_url)
@@ -505,12 +550,31 @@ def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False
     ensure_omo_schema(conn)
     cur = conn.cursor()
 
-    vids = {r["video_id"]: dict(r) for r in cur.execute("SELECT * FROM videos").fetchall()}
-    segs = [dict(r) for r in cur.execute("SELECT * FROM segments ORDER BY seg_id ASC").fetchall()]
+    if video_id:
+      vrows = cur.execute("SELECT * FROM videos WHERE video_id = ?", (video_id,)).fetchall()
+      srows = cur.execute(
+          "SELECT * FROM segments WHERE video_id = ? ORDER BY seg_id ASC",
+          (video_id,),
+      ).fetchall()
+    else:
+      vrows = cur.execute("SELECT * FROM videos").fetchall()
+      srows = cur.execute("SELECT * FROM segments ORDER BY seg_id ASC").fetchall()
+
+    vids = {r["video_id"]: dict(r) for r in vrows}
+    segs = [dict(r) for r in srows]
 
     have_map: dict[int, set[str]] = {}
-    if not force:
-      for sid, fld in cur.execute("SELECT seg_id, field FROM evie_records").fetchall():
+    if not force and segs:
+      if video_id:
+        sids = [int(s["seg_id"]) for s in segs]
+        ph = ",".join("?" * len(sids))
+        erows = cur.execute(
+            f"SELECT seg_id, field FROM evie_records WHERE seg_id IN ({ph})",
+            sids,
+        ).fetchall()
+      else:
+        erows = cur.execute("SELECT seg_id, field FROM evie_records").fetchall()
+      for sid, fld in erows:
         have_map.setdefault(int(sid), set()).add(fld)
     conn.commit()  # Ensure no open transaction before network calls
 
@@ -524,6 +588,11 @@ def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False
       if vrow is None:
         continue
       tfields = build_segment_text_fields(s, vrow)
+      have = have_map.get(sid, set())
+      has_kfs_json = bool(s["keyframes_json"] and s["keyframes_json"] != "[]")
+      if not force and set(tfields.keys()).issubset(have) and ("visual_clip" in have or
+                                                               not has_kfs_json):
+        continue
 
       kfs_valid: list[tuple[Path, float]] = []
       try:
@@ -538,7 +607,6 @@ def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False
           kfs_valid.append((safe_p, float(kf.get("t", 0.0))))
 
       wanted = set(tfields.keys()) | ({"visual_clip"} if kfs_valid else set())
-      have = have_map.get(sid, set())
       if not force and wanted.issubset(have):
         continue
 
@@ -597,7 +665,10 @@ def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False
         rate = embedded / max(0.1, time.time() - t0)
         log.info("Embedded %d segments (%d/%d, %.2f seg/s)", embedded, idx, len(segs), rate)
 
-    rebuild_omo_fts(conn)
+    if video_id is None:
+      fts_cnt = cur.execute("SELECT count(*) FROM segments_fts_porter").fetchone()[0]
+      if force or embedded > 0 or fts_cnt != len(segs):
+        rebuild_omo_fts(conn)
     return {
         "model": "omnievie",
         "embedded": embedded,

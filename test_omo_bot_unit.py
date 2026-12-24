@@ -387,6 +387,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
 
     msg = format_discord_search_reply("clean thinkpad", hits)
     expected = (
+        "Query: `clean thinkpad`\n"
         "[**How To Clean Your Thinkpad! (and make pizza?)**](https://youtu.be/WRviGXwe65I?t=42) "
         "(2026-08-08 video) @ `00:42` *(cosine 0.812)*\n"
         "\n"
@@ -500,11 +501,12 @@ class TestOmoMediaAndBot(unittest.TestCase):
       upsert_video_and_segments(conn, meta, segs2, vlms2)
       self.assertEqual(conn.execute("SELECT count(*) FROM segments").fetchone()[0], 2)
 
-      # Re-upsert with 1 segment -> orphaned seg_idx=1 must be pruned!
+      # Re-upsert with 1 segment -> orphaned seg_idx=1 and its FTS row must be pruned
       segs1 = [segs2[1] | {"seg_idx": 0}]
       upsert_video_and_segments(conn, meta, segs1, [vlms2[1]])
       self.assertEqual(conn.execute("SELECT count(*) FROM segments").fetchone()[0], 1)
-      rebuild_omo_fts(conn)
+      self.assertEqual(conn.execute("SELECT count(*) FROM segments_fts_porter").fetchone()[0], 1)
+      self.assertEqual(conn.execute("SELECT count(*) FROM segments_fts_trigram").fetchone()[0], 1)
       conn.close()
 
       # Lexical fallback + accented 'Blåhaj' query + max_safe_t clamp (198 - 12 = 186s)

@@ -175,12 +175,13 @@ def download_new_channel_videos(
 
 
 def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD_DB) -> dict:
-  """Ingests completed videos on disk not yet in db_path and embeds pending segments."""
+  """Ingests completed videos on disk not yet in db_path and embeds each video immediately."""
   conn = sqlite3.connect(str(db_path), timeout=30.0)
   t0 = time.time()
   new_segs = 0
   ingested_vids = 0
   failed_vids = 0
+  embedded_segs = 0
   try:
     ensure_omo_schema(conn)
     indexed_vids = {r[0] for r in conn.execute("SELECT video_id FROM videos").fetchall()}
@@ -204,15 +205,22 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
             )
             continue
           sids = upsert_video_and_segments(conn, meta, segs, vlms)
+          v_emb = embed_pending_segments(
+              db_path,
+              omnievie_url=services.omnievie_url,
+              video_id=meta.video_id,
+          )
           new_segs += len(sids)
+          embedded_segs += v_emb["embedded"]
           ingested_vids += 1
           log.info(
-              "[%d/%d] %s %s -> %d segments (%s)",
+              "[%d/%d] %s %s -> %d segments (%d embedded) (%s)",
               idx,
               len(new_vids),
               meta.kind,
               meta.video_id,
               len(sids),
+              v_emb["embedded"],
               meta.clean_title[:50],
           )
         except Exception as e:
@@ -221,13 +229,14 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
   finally:
     conn.close()
 
-  # Always run embed_pending_segments (which commits per segment and rebuilds FTS5 at the end)
-  emb_stats = embed_pending_segments(db_path, omnievie_url=services.omnievie_url, force=False)
+  # Catch up any previously ingested segments left un-embedded by an interrupted run
+  tail_emb = embed_pending_segments(db_path, omnievie_url=services.omnievie_url, force=False)
+  embedded_segs += tail_emb["embedded"]
   return {
       "new_videos": ingested_vids,
       "failed_videos": failed_vids,
       "new_segments": new_segs,
-      "embedded_segments": emb_stats["embedded"],
+      "embedded_segments": embedded_segs,
       "elapsed_s": round(time.time() - t0, 2),
   }
 
