@@ -8,6 +8,7 @@ and minimal-permission /omo Discord bot formatting.
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -66,6 +67,7 @@ from omo_vlm import (
 from sync_channel import (
     YTDLP_FILENAME_TEMPLATE,
     _remove_video_media_files,
+    download_new_channel_videos,
     index_unindexed_videos,
     seed_download_archive,
 )
@@ -1386,6 +1388,69 @@ class TestOmoMediaAndBot(unittest.TestCase):
       self.assertEqual(stats["new_videos"], 1)
       self.assertEqual(stats["deleted_videos"], 0)
       self.assertTrue(raw_vid.exists())
+
+  def test_readonly_and_symlink_rotated_cookies_copied_temporarily_for_ytdlp(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tpath = Path(tmp)
+      c1 = tpath / "c1.txt"
+      c2 = tpath / "c2.txt"
+      c1.write_text("# cookie v1\n", encoding="utf-8")
+      c2.write_text("# cookie v2\n", encoding="utf-8")
+      os.chmod(c1, 0o400)
+      os.chmod(c2, 0o400)
+      link = tpath / "current_cookies.txt"
+      link.symlink_to(c1)
+
+      cfg = ServiceConfig(
+          omnievie_url="http://127.0.0.1:9",
+          crispasr_url="http://127.0.0.1:9",
+          vlm_url="http://127.0.0.1:9",
+          vlm_model="m",
+          cookies_file=str(link),
+      )
+      seen_payloads: list[str] = []
+      seen_temp_paths: list[Path] = []
+
+      def _fake_run(cmd, **kwargs):
+        self.assertIn("--no-progress", cmd)
+        c_idx = cmd.index("--cookies")
+        temp_cp = Path(cmd[c_idx + 1])
+        self.assertNotEqual(temp_cp.resolve(), c1.resolve())
+        seen_temp_paths.append(temp_cp)
+        seen_payloads.append(temp_cp.read_text(encoding="utf-8"))
+        # Simulate yt-dlp overwriting the cookie file on exit
+        temp_cp.write_text("# mutated by ytdlp\n", encoding="utf-8")
+
+        class Proc:
+          returncode = 0
+
+        return Proc()
+
+      try:
+        with patch("sync_channel.subprocess.run", side_effect=_fake_run):
+          download_new_channel_videos(
+              vids_root=tpath / "vids",
+              archive_file=tpath / "vids" / "download_archive.txt",
+              db_path=None,
+              cookies_file=cfg.cookies_file,
+          )
+          # Rotate symlink to c2 without recreating ServiceConfig
+          link.unlink()
+          link.symlink_to(c2)
+          download_new_channel_videos(
+              vids_root=tpath / "vids",
+              archive_file=tpath / "vids" / "download_archive.txt",
+              db_path=None,
+              cookies_file=cfg.cookies_file,
+          )
+        self.assertEqual(seen_payloads[0], "# cookie v1\n")
+        self.assertEqual(seen_payloads[-1], "# cookie v2\n")
+        self.assertEqual(c1.read_text(encoding="utf-8"), "# cookie v1\n")
+        self.assertEqual(c2.read_text(encoding="utf-8"), "# cookie v2\n")
+        self.assertTrue(all(not p.exists() for p in seen_temp_paths))
+      finally:
+        os.chmod(c1, 0o600)
+        os.chmod(c2, 0o600)
 
 
 if __name__ == "__main__":

@@ -103,7 +103,7 @@ class ServiceConfig:
       cp = Path(raw_cookies).expanduser()
       if not cp.is_file():
         raise ValueError(f"--cookies file not found: {raw_cookies}")
-      object.__setattr__(self, "cookies_file", str(cp.resolve()))
+      object.__setattr__(self, "cookies_file", os.path.abspath(str(cp)))
     else:
       object.__setattr__(self, "cookies_file", "")
 

@@ -8,8 +8,10 @@ import concurrent.futures
 import contextlib
 import fcntl
 import logging
+import os
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -170,6 +172,24 @@ def _is_default_prod_db(db_path: Path | None) -> bool:
   return db_path is not None and db_path.resolve() == DEFAULT_PROD_DB.resolve()
 
 
+@contextlib.contextmanager
+def _temporary_cookie_copy(cookies_file: str):
+  """Copies `cookies_file` to a private 0600 temp file so yt-dlp never mutates or fails on 0400."""
+  if not cookies_file:
+    yield ""
+    return
+  data = Path(cookies_file).read_bytes()
+  fd, tmp_name = tempfile.mkstemp(prefix=".ytdlp_cookies_", suffix=".txt")
+  try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as f:
+      f.write(data)
+    yield tmp_name
+  finally:
+    with contextlib.suppress(OSError):
+      os.unlink(tmp_name)
+
+
 def download_new_channel_videos(
     vids_root: Path = VIDS_ROOT,
     archive_file: Path = ARCHIVE_FILE,
@@ -196,35 +216,39 @@ def download_new_channel_videos(
   for tab_name, url, out_dir in tabs:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_tmpl = str(out_dir / YTDLP_FILENAME_TEMPLATE)
-    cmd = [
-        "yt-dlp",
-        "--ignore-config",
-        "--socket-timeout",
-        "30",
-        "--download-archive",
-        str(archive_file),
-        "--match-filter",
-        "live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live",
-        "--write-info-json",
-        "--no-write-playlist-metafiles",
-        "--no-overwrites",
-        "--continue",
-        "--ignore-errors",
-        "--limit-rate",
-        rate_limit,
-        "-o",
-        out_tmpl,
-    ]
-    if cookies_file:
-      cmd.extend(["--cookies", cookies_file])
-    cmd.extend(["--", url])
-    log.info("Checking %s: %s...", tab_name, url)
-    try:
-      proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False, timeout=7200)
-      rc_by_tab[tab_name] = proc.returncode
-    except subprocess.TimeoutExpired:
-      log.warning("yt-dlp timed out on %s", tab_name)
-      rc_by_tab[tab_name] = -1
+    with _temporary_cookie_copy(cookies_file) as runtime_cookies:
+      cmd = [
+          "yt-dlp",
+          "--ignore-config",
+          "--no-progress",
+          "--socket-timeout",
+          "30",
+          "--download-archive",
+          str(archive_file),
+          "--match-filter",
+          "live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live",
+          "--write-info-json",
+          "--no-write-playlist-metafiles",
+          "--no-overwrites",
+          "--continue",
+          "--ignore-errors",
+          "--limit-rate",
+          rate_limit,
+          "-o",
+          out_tmpl,
+      ]
+      if runtime_cookies:
+        cmd.extend(["--cookies", runtime_cookies])
+      cmd.extend(["--", url])
+      log.info("Checking %s: %s...", tab_name, url)
+      try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False, timeout=7200)
+        rc_by_tab[tab_name] = proc.returncode
+        if proc.returncode != 0:
+          log.warning("yt-dlp exited with code %d on %s", proc.returncode, tab_name)
+      except subprocess.TimeoutExpired:
+        log.warning("yt-dlp timed out on %s", tab_name)
+        rc_by_tab[tab_name] = -1
 
   seed_download_archive(vids_root, archive_file, db_path=seed_db)
   return rc_by_tab
