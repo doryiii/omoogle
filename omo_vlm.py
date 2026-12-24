@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""
-De-fluffed VLM segment analyzer (OpenAI-compatible /v1/chat/completions).
-Extracts on-screen OCR, distinctive visual props (banning VTuber avatar boilerplate),
-ASR-corrected topic summary, and natural search queries from a segment contact sheet + ASR.
-"""
+"""VLM segment analyzer for on-screen OCR, visual props, and transcript cleanup."""
 
 from __future__ import annotations
 
 import base64
 import concurrent.futures
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Optional
@@ -25,6 +22,8 @@ from omo_media import (
     format_hhmmss,
     normalize_http_endpoint,
 )
+
+log = logging.getLogger("omo_vlm")
 
 SEGMENT_VLM_SYSTEM_PROMPT = """You are indexing video segments from the tech & gaming VTuber YouTube channel "omoimei" for semantic search.
 You receive a timestamped keyframe contact sheet and the rough ASR audio transcript for one segment.
@@ -167,7 +166,7 @@ def analyze_segment_vlm(
         except Exception as e:
             last_err = e
 
-    print(f"[omo-vlm] WARNING: VLM failed for {meta.video_id} seg {seg['seg_idx']}: {last_err}", flush=True)
+    log.warning("VLM failed for %s seg %s: %s", meta.video_id, seg["seg_idx"], last_err)
     return {
         "on_screen_text": "",
         "visual_props": "",

@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""
-Media discovery, Crispasr word-timestamped ASR, keyframe deduplication (dHash),
-speech-aligned segmentation, and contact-sheet generation for @omoimei video search.
-"""
+"""Media discovery, ASR chunking, keyframe deduplication, and segmentation."""
 
 from __future__ import annotations
 
@@ -90,26 +87,10 @@ class ServiceConfig:
 
 def add_service_cli_args(parser) -> None:
     """Registers the dependent service CLI flags (validated explicitly per subcommand mode)."""
-    parser.add_argument(
-        "--omnievie-url",
-        default="",
-        help="OmniEVIE-4B HTTP server URL (e.g. http://localhost:8092)",
-    )
-    parser.add_argument(
-        "--crispasr-url",
-        default="",
-        help="Crispasr / OpenAI-compatible audio transcriptions URL (e.g. http://localhost:9080/v1/audio/transcriptions)",
-    )
-    parser.add_argument(
-        "--vlm-url",
-        default="",
-        help="OpenAI-compatible VLM chat completions URL (e.g. http://localhost:8090/v1/chat/completions)",
-    )
-    parser.add_argument(
-        "--vlm-model",
-        default="",
-        help="Model name sent to --vlm-url (e.g. gemma-4)",
-    )
+    parser.add_argument("--omnievie-url", default="", help="OmniEVIE server URL")
+    parser.add_argument("--crispasr-url", default="", help="Audio transcriptions URL")
+    parser.add_argument("--vlm-url", default="", help="VLM chat completions URL")
+    parser.add_argument("--vlm-model", default="", help="VLM model name")
 
 
 def parse_service_config_or_error(parser, args) -> ServiceConfig:
@@ -124,7 +105,7 @@ def parse_service_config_or_error(parser, args) -> ServiceConfig:
         if not (val or "").strip()
     ]
     if missing:
-        parser.error(f"the following service flags are required: {', '.join(missing)}")
+        parser.error(f"missing required flags: {', '.join(missing)}")
     try:
         return ServiceConfig(
             omnievie_url=args.omnievie_url,

@@ -4,7 +4,7 @@ Multimodal semantic [`@omoimei`](https://www.youtube.com/@omoimei) video search
 
 ## How it works
 
-This is a Discord bot responding to `/omo` slash-command, querying youtube every 12h for new videos to index.
+This is a Discord bot responding to `/omo` slash-command to search omo videos, querying youtube every 12h for new videos to index.
 
 ### Indexing pipeline
 
@@ -20,9 +20,7 @@ The search query is fed into `OmniEVIE-4B` which gives a set of vectors, one per
 
 ## How to use
 
-### Required services
-
-For both [`sync_channel.py`](sync_channel.py) and [`omo_bot.py`](omo_bot.py):
+Required services:
 
 * `OmniEVIE-4B` retrieval server, from https://github.com/doryiii/OmniEVIE-server, passed in via `--omnievie-url`
 * `crispasr` / OpenAI-compatible audio transcription URL supporting `verbose_json` word timestamps via `--crispasr-url`

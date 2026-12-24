@@ -1,26 +1,14 @@
 #!/usr/bin/env python3
-"""
-Standalone minimal-permission Discord bot for @omoimei semantic video search (OmniEVIE-4B).
-
-Permissions & Security:
-  - Uses ONLY slash commands (`/omo`) via `discord.app_commands`.
-  - Zero gateway intents (`discord.Intents.none()`) and `permissions=0`.
-  - Suppresses all Discord mentions (`AllowedMentions.none()`), neutralizes markdown/masked-link/
-    bidi/URL injection in echoed text, validates emitted YouTube URLs against a strict regex,
-    throttles concurrent searches with a semaphore + per-user cooldown, and enforces Discord's
-    2000-character reply limit.
-  - Runs a fixed 12-hour background sync loop on a dedicated 1-worker executor so sync work
-    never starves interactive `/omo` slash-command threads.
-"""
+"""Discord /omo slash-command bot for @omoimei video search."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import concurrent.futures
+import logging
 import os
 import re
-import time
 from pathlib import Path
 from typing import Literal
 
@@ -43,6 +31,8 @@ DISCORD_MAX_CHARS = 1950
 MAX_CONCURRENT_SEARCHES = 4
 SEARCH_TIMEOUT_SECONDS = 15.0
 NO_MENTIONS = discord.AllowedMentions.none()
+
+log = logging.getLogger("omo_bot")
 
 SAFE_YT_URL_RE = re.compile(r"^https://youtu\.be/[A-Za-z0-9_-]{11}(?:\?t=[0-9]{1,6})?$")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -96,20 +86,15 @@ def _hit_display_score(hit: dict) -> float:
 
 
 def format_query_log_line(user_name: str, user_id: int | str, query: str, scope: str, hits: list[dict]) -> str:
-    ts = time.strftime("%Y-%m-%d %H:%M:%S")
     u_clean = _clean_log_text(user_name, max_len=64)
     q_clean = _clean_log_text(query, max_len=140)
     filt_part = f" (filter={scope})" if scope != "all" else ""
     valid_hits = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
     if not valid_hits:
-        return f"[omo-bot] {ts} | {u_clean} ({user_id}) searched {q_clean!r}{filt_part} -> no hits"
+        return f"{u_clean} ({user_id}) searched {q_clean!r}{filt_part} -> no hits"
     top = valid_hits[0]
-    t_clean = _clean_log_text(top.get("title") or "Untitled", max_len=90)
     score = _hit_display_score(top)
-    return (
-        f"[omo-bot] {ts} | {u_clean} ({user_id}) searched {q_clean!r}{filt_part} "
-        f"-> {t_clean!r} ({top['url']}) cosine={score:.3f}"
-    )
+    return f"{u_clean} ({user_id}) searched {q_clean!r}{filt_part} -> {top['url']} cosine={score:.3f}"
 
 
 def _format_hit_line(hit: dict, suppress_embed: bool) -> str:
@@ -154,7 +139,7 @@ def format_discord_search_reply(
 
     if not url_valid:
         scope_note = f" (filter: {scope})" if scope != "all" else ""
-        return f"No matching @omoimei clips found for {safe_q}{scope_note}."
+        return f"No results for {safe_q}{scope_note}."
 
     top_hit = url_valid[0]
     see_also_hits = []
@@ -193,16 +178,16 @@ class OmoSearchBot(discord.Client):
     async def setup_hook(self) -> None:
         try:
             await self.tree.sync()
-            print("[omo-bot] Synced global /omo slash command", flush=True)
+            log.info("Synced /omo command")
         except discord.HTTPException as e:
-            print(f"[omo-bot] WARNING: slash command sync failed ({e}); existing global commands remain active", flush=True)
+            log.warning("Command sync failed: %s", e)
 
         if self.application_id:
             invite_url = (
                 f"https://discord.com/oauth2/authorize?client_id={self.application_id}"
                 f"&permissions=0&scope=bot%20applications.commands"
             )
-            print(f"[omo-bot] Minimal-permission OAuth2 Invite URL:\n  {invite_url}", flush=True)
+            log.info("Invite URL: %s", invite_url)
 
         self._sync_task = asyncio.create_task(self._periodic_sync_loop())
 
@@ -227,21 +212,21 @@ class OmoSearchBot(discord.Client):
             await asyncio.sleep(SYNC_INTERVAL_SECONDS)
             async with self._sync_lock:
                 try:
-                    print("[omo-bot] Starting scheduled 12h @omoimei video sync...", flush=True)
+                    log.info("Starting 12h sync...")
                     stats = await loop.run_in_executor(
                         self._sync_executor,
                         lambda: run_sync_cycle(services=services, db_path=self.engine.db_path, blocking_lock=False),
                     )
-                    print(f"[omo-bot] 12h sync complete: {stats}", flush=True)
+                    log.info("Sync complete: %s", stats)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    print(f"[omo-bot] 12h sync error: {type(e).__name__}: {e}", flush=True)
+                    log.error("Sync error (%s): %s", type(e).__name__, e)
                 finally:
                     try:
                         await asyncio.to_thread(self.engine.reload_if_changed)
                     except Exception as e:
-                        print(f"[omo-bot] Reload error: {e}", flush=True)
+                        log.error("Reload error: %s", e)
 
 
 def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
@@ -263,7 +248,7 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
         if not trimmed_q:
             try:
                 await interaction.response.send_message(
-                    "Please enter a non-empty search query.",
+                    "Please enter a search query.",
                     ephemeral=True,
                     allowed_mentions=NO_MENTIONS,
                 )
@@ -292,15 +277,12 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
                     )
 
             hits = await asyncio.wait_for(_run_bounded(), timeout=SEARCH_TIMEOUT_SECONDS)
-            print(
-                format_query_log_line(str(interaction.user), interaction.user.id, trimmed_q, filter, hits),
-                flush=True,
-            )
+            log.info("%s", format_query_log_line(str(interaction.user), interaction.user.id, trimmed_q, filter, hits))
             msg = format_discord_search_reply(trimmed_q, hits, scope=filter)
         except Exception as e:
             search_failed = True
-            print(f"[omo-bot] /omo query error ({type(e).__name__}): {e}", flush=True)
-            msg = "Search backend is temporarily unavailable. Please try again in a moment."
+            log.error("Query error (%s): %s", type(e).__name__, e)
+            msg = "Search is temporarily unavailable. Try again in a moment."
 
         try:
             await interaction.followup.send(
@@ -309,7 +291,7 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
                 suppress_embeds=(search_failed or len(hits) == 0),
             )
         except discord.HTTPException as e:
-            print(f"[omo-bot] followup.send failed: {e}", flush=True)
+            log.warning("followup.send failed: %s", e)
 
     @bot.tree.error
     async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
@@ -323,7 +305,7 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
             except discord.HTTPException:
                 pass
             return
-        print(f"[omo-bot] AppCommandError: {type(error).__name__}: {error}", flush=True)
+        log.error("AppCommandError: %s: %s", type(error).__name__, error)
 
     return bot
 
@@ -335,14 +317,14 @@ def _load_bot_token(token_file: str) -> str:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Standalone /omo Discord slash-command bot (OmniEVIE-4B, 12h sync).")
+    parser = argparse.ArgumentParser(description="Discord /omo video search bot.")
     parser.add_argument(
         "--token-file",
         default="",
-        help="Path to file containing Discord bot token (or set OMO_DISCORD_TOKEN env var)",
+        help="Discord bot token file (or set OMO_DISCORD_TOKEN)",
     )
-    parser.add_argument("--db", default=str(DEFAULT_PROD_DB), help="Path to SQLite search DB")
-    parser.add_argument("--cli-query", default="", help="Run a one-shot CLI test query and print the exact Discord reply")
+    parser.add_argument("--db", default=str(DEFAULT_PROD_DB), help="SQLite search DB path")
+    parser.add_argument("--cli-query", default="", help="Run a one-shot query and print the Discord reply")
     parser.add_argument("--cli-filter", default="all", choices=list(SCOPE_TO_KINDS.keys()))
     add_service_cli_args(parser)
     args = parser.parse_args()
@@ -350,11 +332,12 @@ def main():
     db_p = Path(args.db)
     if args.cli_query:
         if not (args.omnievie_url or "").strip():
-            parser.error("the following service flags are required for --cli-query: --omnievie-url")
+            parser.error("--omnievie-url is required with --cli-query")
         try:
             omnievie_url = normalize_http_endpoint(args.omnievie_url, "--omnievie-url")
         except ValueError as e:
             parser.error(str(e))
+        discord.utils.setup_logging()
         engine = OmoHybridSearchEngine(db_path=db_p, omnievie_url=omnievie_url)
         try:
             hits = engine.search(
@@ -371,12 +354,11 @@ def main():
     services = parse_service_config_or_error(parser, args)
     token = _load_bot_token(args.token_file)
     if not token:
-        raise SystemExit(
-            "Error: Discord bot token required. Set OMO_DISCORD_TOKEN env var or pass --token-file /path/to/token."
-        )
+        raise SystemExit("Discord token required (set OMO_DISCORD_TOKEN or pass --token-file)")
 
+    discord.utils.setup_logging()
     bot = build_bot(db_path=db_p, services=services)
-    bot.run(token)
+    bot.run(token, log_handler=None)
 
 
 if __name__ == "__main__":

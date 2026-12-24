@@ -317,13 +317,12 @@ class TestOmoMediaAndBot(unittest.TestCase):
         self.assertIn("*(cosine 0.464)*", low_top_msg)
         self.assertNotIn("See also", low_top_msg)
 
-        # Per-query log line includes user, query, top1 title + URL + cosine, and strips newline/ANSI injection
+        # Per-query log line includes user, query, top1 URL + cosine (no title), and strips newline/ANSI injection
         log_ln = format_query_log_line("dory\n\x1b[31mFAKE", 42, "taco\nspoof", "all", hits)
-        self.assertNotIn("\n", log_ln)
-        self.assertNotIn("\x1b", log_ln)
-        self.assertIn("dory FAKE (42) searched 'taco spoof'", log_ln)
-        self.assertIn("'How To Clean Your Thinkpad! (and make pizza?)'", log_ln)
-        self.assertIn("(https://youtu.be/WRviGXwe65I?t=42) cosine=0.812", log_ln)
+        self.assertEqual(
+            log_ln,
+            "dory FAKE (42) searched 'taco spoof' -> https://youtu.be/WRviGXwe65I?t=42 cosine=0.812",
+        )
 
         no_hit_msg = format_discord_search_reply("@everyone [[Nitro](https://evil.tld)] discord.gg/xyz", [])
         self.assertIn("@\u200beveryone", no_hit_msg)

@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
-"""
-OmniEVIE-4B Video Segment Index & Hybrid Search Engine for @omoimei.
-
-Combines:
-  - Tencent/OmniEVIE-4B ST-HAC multi-vector late interaction (K<=128 x 64D int8 clusters)
-  - Zero-reencode ST-HAC temporal cluster localization + Crispasr word-window timestamp snapping
-  - Score-gated SQLite FTS5 (Porter + Trigram + Unicode/diacritic folding + OOV fuzzy typo recovery)
-  - Automatic DB change detection + graceful lexical fallback if the GPU embedder is offline
-"""
+"""Video segment index and hybrid search engine (OmniEVIE-4B + SQLite FTS5)."""
 
 from __future__ import annotations
 
 import base64
 import difflib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -27,6 +20,8 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from omo_media import VALID_YT_ID_RE, VideoMeta, format_hhmmss, normalize_http_endpoint, resolve_safe_frame_path
+
+log = logging.getLogger("omo_index")
 
 NOISE_THETA = 0.38
 NOISE_BETA = 2.5
@@ -508,7 +503,7 @@ def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False
                         text_payloads.append((fname, k_t, codes_t))
             except Exception as e:
                 failed += 1
-                print(f"  [omnievie] WARNING: failed segment seg_id={sid}: {e}", flush=True)
+                log.warning("Failed to embed segment %d: %s", sid, e)
                 continue
 
             # 2. Commit each segment immediately (<0.5 ms write lock in WAL mode)
@@ -537,7 +532,7 @@ def embed_pending_segments(db_path: Path, omnievie_url: str, force: bool = False
             embedded += 1
             if embedded % 25 == 0:
                 rate = embedded / max(0.1, time.time() - t0)
-                print(f"  [omnievie] {embedded} segments embedded ({idx}/{len(segs)}, {rate:.2f} seg/s)...", flush=True)
+                log.info("Embedded %d segments (%d/%d, %.2f seg/s)", embedded, idx, len(segs), rate)
 
         rebuild_omo_fts(conn)
         return {"model": "omnievie", "embedded": embedded, "failed": failed, "elapsed_s": round(time.time() - t0, 2)}
@@ -808,9 +803,11 @@ class OmoHybridSearchEngine:
             self.seg_pos_to_vis_rec = seg_pos_to_vis_rec
             self._loaded_sig = sig_before
 
-        print(
-            f"[OmoHybridSearch] Loaded {len(seg_ids_list)} segments ({keep} OmniEVIE ST-HAC records) in {(time.time()-t0)*1000:.1f} ms",
-            flush=True,
+        log.info(
+            "Loaded %d segments (%d vector records) in %.1f ms",
+            len(seg_ids_list),
+            keep,
+            (time.time() - t0) * 1000,
         )
 
     def _fts_scores(
@@ -949,7 +946,7 @@ class OmoHybridSearchEngine:
                             trigram_scores[dsid] = trigram_scores.get(dsid, 0.0) + bonus
             conn.rollback()
         except sqlite3.OperationalError as e:
-            print(f"[OmoHybridSearch] FTS5 warning: {e}", flush=True)
+            log.warning("FTS5 warning: %s", e)
         finally:
             conn.close()
 
@@ -1115,7 +1112,7 @@ class OmoHybridSearchEngine:
             except Exception as e:
                 if not use_fts or modality_filter == "visual_only":
                     raise
-                print(f"[OmoHybridSearch] OmniEVIE unavailable ({e}); degrading to FTS5 lexical search", flush=True)
+                log.warning("OmniEVIE unavailable (%s); falling back to FTS5", e)
 
         if q_parsed is not None:
             seg_scores, seg_raw_cos, best_field = self._score_evie_snapshot(

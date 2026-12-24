@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""
-Continuous YouTube channel sync + incremental OmniEVIE-4B indexer for @omoimei.
-
-Features:
-  1. Cross-process file lock (.omo_sync.lock) so manual runs and the bot's 12h loop
-     never collide on yt-dlp, download_archive.txt, or SQLite writes.
-  2. Auto-seeds vids/download_archive.txt atomically from all completed [VIDEO_ID] files.
-  3. Polls /shorts, /videos, and /streams with --trim-filenames, --ignore-config,
-     --write-info-json, and live_status filter (skipping is_live, is_upcoming, post_live).
-  4. Per-video error isolation so one corrupt/transient video failure never blocks
-     indexing or OmniEVIE embedding of other videos.
-"""
+"""YouTube channel sync and incremental indexer for @omoimei."""
 
 from __future__ import annotations
 
@@ -18,11 +7,14 @@ import argparse
 import concurrent.futures
 import contextlib
 import fcntl
+import logging
 import sqlite3
 import subprocess
 import threading
 import time
 from pathlib import Path
+
+import discord.utils
 
 from omo_index import embed_pending_segments, ensure_omo_schema, upsert_video_and_segments
 from omo_media import (
@@ -46,6 +38,7 @@ ARCHIVE_FILE = VIDS_ROOT / "download_archive.txt"
 DEFAULT_PROD_DB = WORKSPACE_DIR / "omo_search.db"
 SYNC_LOCK_FILE = WORKSPACE_DIR / ".omo_sync.lock"
 
+log = logging.getLogger("sync_channel")
 _asr_lock = threading.Lock()
 
 
@@ -129,7 +122,7 @@ def download_new_channel_videos(
     """Checks /shorts, /videos, and /streams for any uploads not yet in download_archive.txt."""
     seeded = seed_download_archive(vids_root, archive_file)
     if seeded:
-        print(f"[sync] Seeded {seeded} existing videos into {archive_file}", flush=True)
+        log.info("Seeded %d videos into %s", seeded, archive_file)
 
     videos_dir = (vids_root / "videos") if (vids_root / "videos").exists() else (vids_root / "vids")
     streams_dir = (vids_root / "streams") if (vids_root / "streams").exists() else videos_dir
@@ -162,12 +155,12 @@ def download_new_channel_videos(
             "--",
             url,
         ]
-        print(f"[sync] Checking {tab_name}: {url}...", flush=True)
+        log.info("Checking %s: %s...", tab_name, url)
         try:
             proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False, timeout=7200)
             rc_by_tab[tab_name] = proc.returncode
         except subprocess.TimeoutExpired:
-            print(f"[sync] WARNING: yt-dlp timed out on {tab_name}", flush=True)
+            log.warning("yt-dlp timed out on %s", tab_name)
             rc_by_tab[tab_name] = -1
 
     seed_download_archive(vids_root, archive_file)
@@ -189,28 +182,35 @@ def index_unindexed_videos(services: ServiceConfig, db_path: Path = DEFAULT_PROD
         new_vids = [v for v in all_vids if v.video_id not in indexed_vids]
 
         if new_vids:
-            print(f"[sync] Indexing {len(new_vids)} newly discovered videos into {db_path.name}...", flush=True)
+            log.info("Indexing %d new videos into %s", len(new_vids), db_path.name)
             for idx, meta in enumerate(new_vids, start=1):
                 try:
                     _, segs, vlms = ingest_one_media(meta, services=services, force=False)
                     non_skipped = [v for v in vlms if not v.get("skipped")]
                     if non_skipped and all("error" in v for v in non_skipped):
                         failed_vids += 1
-                        print(
-                            f"  [{idx}/{len(new_vids)}] WARNING: skipping commit for {meta.video_id} because VLM failed on all active segments",
-                            flush=True,
+                        log.warning(
+                            "[%d/%d] Skipping %s (VLM failed on all segments)",
+                            idx,
+                            len(new_vids),
+                            meta.video_id,
                         )
                         continue
                     sids = upsert_video_and_segments(conn, meta, segs, vlms)
                     new_segs += len(sids)
                     ingested_vids += 1
-                    print(
-                        f"  [{idx}/{len(new_vids)}] {meta.kind} {meta.video_id} -> {len(sids)} segments ({meta.clean_title[:50]})",
-                        flush=True,
+                    log.info(
+                        "[%d/%d] %s %s -> %d segments (%s)",
+                        idx,
+                        len(new_vids),
+                        meta.kind,
+                        meta.video_id,
+                        len(sids),
+                        meta.clean_title[:50],
                     )
                 except Exception as e:
                     failed_vids += 1
-                    print(f"  [{idx}/{len(new_vids)}] ERROR ingesting {meta.video_id}: {e}", flush=True)
+                    log.error("[%d/%d] Failed ingesting %s: %s", idx, len(new_vids), meta.video_id, e)
     finally:
         conn.close()
 
@@ -232,24 +232,25 @@ def run_sync_cycle(
 ) -> dict:
     with acquire_sync_flock(blocking=blocking_lock) as acquired:
         if not acquired:
-            print("[sync] Another sync process holds .omo_sync.lock; skipping overlapping run.", flush=True)
+            log.info("Sync already running; skipping")
             return {"skipped_locked": True, "new_videos": 0, "embedded_segments": 0}
         download_new_channel_videos()
         return index_unindexed_videos(services=services, db_path=db_path)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="YouTube sync and incremental OmniEVIE-4B indexer for @omoimei.")
+    parser = argparse.ArgumentParser(description="Sync and index @omoimei videos.")
     parser.add_argument("--db", default=str(DEFAULT_PROD_DB))
     add_service_cli_args(parser)
     args = parser.parse_args()
 
     services = parse_service_config_or_error(parser, args)
+    discord.utils.setup_logging()
     stats = run_sync_cycle(
         services=services,
         db_path=Path(args.db),
     )
-    print(f"[sync] Cycle complete: {stats}", flush=True)
+    log.info("Cycle complete: %s", stats)
 
 
 if __name__ == "__main__":
