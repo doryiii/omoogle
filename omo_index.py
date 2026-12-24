@@ -560,9 +560,9 @@ def embed_pending_segments(
     force: bool = False,
     video_id: Optional[str] = None,
 ) -> dict:
+  client_evie = OmniEVIEClient(omnievie_url)
   conn = sqlite3.connect(str(db_path), timeout=30.0)
   conn.row_factory = sqlite3.Row
-  client_evie = OmniEVIEClient(omnievie_url)
   try:
     ensure_omo_schema(conn)
     cur = conn.cursor()
@@ -924,7 +924,11 @@ class OmoHybridSearchEngine:
     self.evie_loc_meta: list[Optional[tuple[np.ndarray, list, list]]] = []
     self.seg_pos_to_vis_rec: dict[int, int] = {}
 
-    self.reload()
+    try:
+      self.reload()
+    except Exception:
+      self.evie_client.close()
+      raise
 
   def reload_if_changed(self) -> bool:
     with self._lock:
@@ -1498,7 +1502,7 @@ class OmoHybridSearchEngine:
           "visual_props": seg["visual_props"] or "",
           "on_screen_text": seg["on_screen_text"] or "",
           "topic_summary": seg["topic_summary"] or "",
-          "similarity": round(sid_to_similarity.get(sid, 0.0), 4),
+          "similarity": round(sid_to_similarity[sid], 4) if sid in sid_to_similarity else None,
           "dense_score": round(sid_to_dense.get(sid, 0.0), 4),
           "hybrid_score": round(final_scores[sid], 6),
       })

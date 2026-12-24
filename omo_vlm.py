@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import contextlib
 import json
 import logging
 import re
@@ -146,8 +147,16 @@ def analyze_segment_vlm(
     return empty_res
 
   last_err = None
-  http = session or requests
   include_template_kwargs = True
+
+  @contextlib.contextmanager
+  def _http_session():
+    if session is not None:
+      yield session
+      return
+    with requests.Session() as local_sess:
+      local_sess.trust_env = False
+      yield local_sess
 
   sheet_bytes = build_contact_sheet_jpeg(seg.get("keyframes") or [], max_panels=6)
   b64 = base64.b64encode(sheet_bytes).decode("ascii")
@@ -163,68 +172,69 @@ def analyze_segment_vlm(
   tr = (seg.get("transcript") or "").strip()
   user_lines.append(f"ASR Transcript: {tr if tr else '(no speech / music or gameplay only)'}")
 
-  for attempt in range(2):
-    if attempt > 0 and retry_delay_s > 0.0:
-      time.sleep(retry_delay_s)
-    try:
-      payload: dict[str, Any] = {
-          "model":
-              model_name,
-          "temperature":
-              0.15 if attempt == 0 else 0.3,
-          "max_tokens":
-              500 if attempt == 0 else 720,
-          "messages": [
-              {
-                  "role": "system",
-                  "content": SEGMENT_VLM_SYSTEM_PROMPT
-              },
-              {
-                  "role":
-                      "user",
-                  "content": [
-                      {
-                          "type": "image_url",
-                          "image_url": {
-                              "url": f"data:image/jpeg;base64,{b64}"
-                          }
-                      },
-                      {
-                          "type": "text",
-                          "text": "\n".join(user_lines)
-                      },
-                  ],
-              },
-          ],
-      }
-      if include_template_kwargs:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+  with _http_session() as http:
+    for attempt in range(2):
+      if attempt > 0 and retry_delay_s > 0.0:
+        time.sleep(retry_delay_s)
+      try:
+        payload: dict[str, Any] = {
+            "model":
+                model_name,
+            "temperature":
+                0.15 if attempt == 0 else 0.3,
+            "max_tokens":
+                500 if attempt == 0 else 720,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": SEGMENT_VLM_SYSTEM_PROMPT
+                },
+                {
+                    "role":
+                        "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/jpeg;base64,{b64}"
+                            }
+                        },
+                        {
+                            "type": "text",
+                            "text": "\n".join(user_lines)
+                        },
+                    ],
+                },
+            ],
+        }
+        if include_template_kwargs:
+          payload["chat_template_kwargs"] = {"enable_thinking": False}
 
-      r = http.post(api_url, json=payload, timeout=(5.0, 90.0))
-      if r.status_code == 400 and include_template_kwargs:
-        include_template_kwargs = False
-      r.raise_for_status()
-      content = r.json()["choices"][0]["message"].get("content") or ""
-      obj = _parse_json_obj(content)
-      sq = obj.get("search_queries") or []
-      if isinstance(sq, str):
-        sq = [s.strip() for s in sq.split(";") if s.strip()]
-      result = {
-          "on_screen_text":
-              str(obj.get("on_screen_text") or "").strip(),
-          "visual_props":
-              str(obj.get("visual_props") or "").strip(),
-          "topic_summary":
-              str(obj.get("topic_summary") or "").strip(),
-          "search_queries": [str(x).strip() for x in sq if str(x).strip()]
-                            if isinstance(sq, list) else [],
-          "skipped":
-              False,
-      }
-      atomic_write_text(cache_file, json.dumps(result, ensure_ascii=False, indent=2))
-      return result
-    except Exception as e:
-      last_err = e
+        r = http.post(api_url, json=payload, timeout=(5.0, 90.0))
+        if r.status_code == 400 and include_template_kwargs:
+          include_template_kwargs = False
+        r.raise_for_status()
+        content = r.json()["choices"][0]["message"].get("content") or ""
+        obj = _parse_json_obj(content)
+        sq = obj.get("search_queries") or []
+        if isinstance(sq, str):
+          sq = [s.strip() for s in sq.split(";") if s.strip()]
+        result = {
+            "on_screen_text":
+                str(obj.get("on_screen_text") or "").strip(),
+            "visual_props":
+                str(obj.get("visual_props") or "").strip(),
+            "topic_summary":
+                str(obj.get("topic_summary") or "").strip(),
+            "search_queries": [str(x).strip() for x in sq if str(x).strip()] if isinstance(
+                sq, list) else [],
+            "skipped":
+                False,
+        }
+        atomic_write_text(cache_file, json.dumps(result, ensure_ascii=False, indent=2))
+        return result
+      except Exception as e:
+        last_err = e
 
   log.warning("VLM failed for %s seg %s: %s", meta.video_id, seg["seg_idx"], last_err)
   return {
@@ -247,10 +257,12 @@ def analyze_video_segments_parallel(
 ) -> list[dict]:
   results: list[dict] = [{}] * len(segments)
   with requests.Session() as sess:
+    sess.trust_env = False
     adapter = HTTPAdapter(pool_connections=2, pool_maxsize=max(4, max_workers + 1))
     sess.mount("http://", adapter)
     sess.mount("https://", adapter)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    try:
       fut_to_idx = {
           pool.submit(
               analyze_segment_vlm,
@@ -266,4 +278,6 @@ def analyze_video_segments_parallel(
       for fut in concurrent.futures.as_completed(fut_to_idx):
         idx = fut_to_idx[fut]
         results[idx] = fut.result()
+    finally:
+      pool.shutdown(wait=True, cancel_futures=True)
   return results

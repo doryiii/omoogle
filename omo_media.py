@@ -32,9 +32,9 @@ CACHE_ROOT = WORKSPACE_DIR / ".cache"
 FRAMES_ROOT = CACHE_ROOT / "frames"
 
 VIDEO_EXTS = {".mkv", ".webm", ".mp4", ".mov", ".m4v"}
-VALID_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+VALID_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
 FILENAME_RE = re.compile(
-    r"^(?P<date>\d{4}-\d{2}-\d{2})\s*-\s*(?P<title>.+?)\s*\[(?P<id>[A-Za-z0-9_-]{11})\]$")
+    r"^(?P<date>\d{4}-\d{2}-\d{2})\s*-\s*(?P<title>.+?)\s*\[(?P<id>[A-Za-z0-9_-]{11})\]\Z")
 HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]+)")
 PTS_TIME_RE = re.compile(r"pts_time:([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
 SHOWINFO_PTS_RE = re.compile(
@@ -404,6 +404,7 @@ def transcribe_video(
   input_uri = f"file:{meta.path.resolve()}"
 
   with requests.Session() as sess:
+    sess.trust_env = False
     for c_idx in range(num_chunks):
       offset = c_idx * chunk_sec
       rem = meta.duration_s - offset

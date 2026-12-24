@@ -7,12 +7,14 @@ and minimal-permission /omo Discord bot formatting.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import os
 import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -26,6 +28,7 @@ from channel_config import normalize_channel_url, validate_channel_config
 from omo_bot import (
     MAX_RESULTS_COUNT,
     OmoSearchBot,
+    SAFE_YT_URL_RE,
     SCOPE_TO_KINDS,
     SYNC_INTERVAL_HOURS,
     _safe_code_span_text,
@@ -48,6 +51,7 @@ from omo_media import (
     FILENAME_RE,
     PTS_TIME_RE,
     ServiceConfig,
+    VALID_YT_ID_RE,
     VideoMeta,
     _parse_showinfo_pts,
     build_video_segments,
@@ -70,6 +74,7 @@ from omo_vlm import (
 from sync_channel import (
     YTDLP_FILENAME_TEMPLATE,
     _remove_video_media_files,
+    _run_cancellable_subprocess,
     download_new_channel_videos,
     index_unindexed_videos,
     seed_download_archive,
@@ -543,12 +548,12 @@ class TestOmoMediaAndBot(unittest.TestCase):
     expected = (
         "Query: `clean thinkpad`\n"
         "[**How To Clean Your Thinkpad! (and make pizza?)**](https://youtu.be/WRviGXwe65I?t=42) "
-        "(2026-08-08 video) @ `00:42` *(cosine 0.812)*\n"
+        "`00:42` - 2026-08-08 video *(cosine 0.812)*\n"
         "\n"
         "-# See also\n"
-        "- [**Lets talk about tech! ［ Breakfast and Tech with omo! #2 ］**]"
+        "-# • [Lets talk about tech! ［ Breakfast and Tech with omo! #2 ］]"
         "(<https://youtu.be/aiVM3Q8tgxE?t=615>) "
-        "(2025-12-10 stream) @ `10:15` *(cosine 0.745)*")
+        "`10:15` - 2025-12-10 stream *(cosine 0.745)*")
     self.assertEqual(msg, expected)
     self.assertNotIn("Small Phone", msg)
     self.assertNotIn("T420", msg)
@@ -558,10 +563,15 @@ class TestOmoMediaAndBot(unittest.TestCase):
     single_msg = format_discord_search_reply("taco", [hits[0], hits[2]])
     self.assertNotIn("See also", single_msg)
 
-    # Even if #1 itself is below 0.50, #1 is ALWAYS shown (with no 'See also')
+    # Even if #1 itself is below 0.50, #1 is ALWAYS shown (with no 'See also'),
+    # and 00:00 timestamps at the start of a video/short are omitted cleanly
     low_top_msg = format_discord_search_reply("offtopic", [hits[2], hits[2]])
-    self.assertIn("Small Phone, Big Performance, Cheap Price!", low_top_msg)
-    self.assertIn("*(cosine 0.464)*", low_top_msg)
+    self.assertIn(
+        "[**Small Phone, Big Performance, Cheap Price!**](https://youtu.be/vtPOAjYtm0w) - "
+        "2025-05-22 short *(cosine 0.464)*",
+        low_top_msg,
+    )
+    self.assertNotIn("00:00", low_top_msg)
     self.assertNotIn("See also", low_top_msg)
 
     # Per-query log line has user, query, top1 URL + cosine, and strips newline/ANSI injection
@@ -1442,7 +1452,8 @@ class TestOmoMediaAndBot(unittest.TestCase):
         return Proc()
 
       try:
-        with patch("sync_channel.subprocess.run", side_effect=_fake_run):
+        with patch("sync_channel._run_cancellable_subprocess",
+                   side_effect=lambda cmd, **kw: _fake_run(cmd, **kw).returncode):
           download_new_channel_videos(
               vids_root=tpath / "vids",
               archive_file=tpath / "vids" / "download_archive.txt",
@@ -1493,6 +1504,53 @@ class TestOmoMediaAndBot(unittest.TestCase):
           classify_video_kind(Path("/tmp/videos/v.mp4"), 2000.0, "let's play pokemon", {}),
           "stream",
       )
+
+  def test_regex_z_anchors_lexical_score_badge_and_cancellable_subprocess(self):
+    # \Z rejects trailing newline injection that Python's $ allows
+    self.assertIsNone(SAFE_YT_URL_RE.match("https://youtu.be/WRviGXwe65I\n"))
+    self.assertIsNone(VALID_YT_ID_RE.match("WRviGXwe65I\n"))
+
+    # FTS-only fallback hits display *(lexical)* instead of fake *(cosine 0.019)*
+    lex_hits = [
+        {
+            "kind": "short",
+            "title": "Lexical Fallback Hit",
+            "upload_date": "2026-03-01",
+            "timestamp_s": 0.0,
+            "timestamp_str": "00:00",
+            "url": "https://youtu.be/vtPOAjYtm0w",
+            "matched_field": "fts",
+            "similarity": None,
+            "dense_score": 0.0,
+            "hybrid_score": 0.0189,
+        },
+    ]
+    lex_reply = format_discord_search_reply("thinkpad", lex_hits)
+    self.assertIn("*(lexical)*", lex_reply)
+    self.assertNotIn("*(cosine", lex_reply)
+    self.assertIn("lexical=0.019", format_query_log_line("dory", 1, "thinkpad", "all", lex_hits))
+
+    # Cancellable subprocess kills a blocking child process group immediately on cancel_event
+    cancel_ev = threading.Event()
+    t0 = time.monotonic()
+    threading.Timer(0.15, cancel_ev.set).start()
+    rc = _run_cancellable_subprocess(["sleep", "30"], timeout_s=30.0, cancel_event=cancel_ev)
+    self.assertEqual(rc, -2)
+    self.assertLess(time.monotonic() - t0, 3.0)
+
+    # OmoSearchBot.close() cleanly shuts down executors and sets _shutdown_event
+    class DummyClient:
+
+      def close(self):
+        pass
+
+    class DummyEngine:
+      db_path = Path("/tmp/none.db")
+      evie_client = DummyClient()
+
+    bot = OmoSearchBot(engine=DummyEngine())
+    asyncio.run(bot.close())
+    self.assertTrue(bot._shutdown_event.is_set())
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import logging
 import os
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -191,12 +192,52 @@ def _temporary_cookie_copy(cookies_file: str):
       os.unlink(tmp_name)
 
 
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    timeout_s: float,
+    cancel_event: Optional[threading.Event] = None,
+) -> int:
+  """Runs `cmd` in its own process group so timeouts or shutdown cleanly terminate all children."""
+  proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
+  deadline = time.monotonic() + timeout_s
+  try:
+    while True:
+      rc = proc.poll()
+      if rc is not None:
+        return rc
+      if cancel_event is not None and cancel_event.is_set():
+        _terminate_process_group(proc)
+        return -2
+      rem = deadline - time.monotonic()
+      if rem <= 0.0:
+        _terminate_process_group(proc)
+        raise subprocess.TimeoutExpired(cmd, timeout_s)
+      time.sleep(min(0.4, rem))
+  except BaseException:
+    if proc.poll() is None:
+      _terminate_process_group(proc)
+    raise
+
+
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+  with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+    os.killpg(proc.pid, signal.SIGTERM)
+  try:
+    proc.wait(timeout=1.5)
+  except subprocess.TimeoutExpired:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+      os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+      proc.wait(timeout=1.0)
+
+
 def download_new_channel_videos(
     vids_root: Path = VIDS_ROOT,
     archive_file: Path = ARCHIVE_FILE,
     db_path: Path | None = DEFAULT_PROD_DB,
     cookies_file: str = "",
     rate_limit: str = "8M",
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, int]:
   """Checks /shorts, /videos, and /streams for any uploads not yet in download_archive.txt."""
   seed_db = db_path if (archive_file != ARCHIVE_FILE or _is_default_prod_db(db_path)) else None
@@ -215,6 +256,8 @@ def download_new_channel_videos(
 
   rc_by_tab: dict[str, int] = {}
   for tab_name, url, out_dir in tabs:
+    if cancel_event is not None and cancel_event.is_set():
+      break
     out_dir.mkdir(parents=True, exist_ok=True)
     out_tmpl = str(out_dir / YTDLP_FILENAME_TEMPLATE)
     with _temporary_cookie_copy(cookies_file) as runtime_cookies:
@@ -243,10 +286,10 @@ def download_new_channel_videos(
       cmd.extend(["--", url])
       log.info("Checking %s: %s...", tab_name, url)
       try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False, timeout=7200)
-        rc_by_tab[tab_name] = proc.returncode
-        if proc.returncode != 0:
-          log.warning("yt-dlp exited with code %d on %s", proc.returncode, tab_name)
+        rc = _run_cancellable_subprocess(cmd, timeout_s=7200.0, cancel_event=cancel_event)
+        rc_by_tab[tab_name] = rc
+        if rc != 0:
+          log.warning("yt-dlp exited with code %d on %s", rc, tab_name)
       except subprocess.TimeoutExpired:
         log.warning("yt-dlp timed out on %s", tab_name)
         rc_by_tab[tab_name] = -1
@@ -260,6 +303,7 @@ def index_unindexed_videos(
     db_path: Path = DEFAULT_PROD_DB,
     vids_root: Path = VIDS_ROOT,
     delete_indexed_media: Optional[bool] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
   """Ingests completed videos on disk not yet in db_path, embeds them, and removes raw media."""
   allow_cleanup = (_is_default_prod_db(db_path)
@@ -282,6 +326,8 @@ def index_unindexed_videos(
     if new_vids:
       log.info("Indexing %d new videos into %s", len(new_vids), db_path.name)
       for idx, meta in enumerate(new_vids, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+          break
         try:
           _, segs, vlms = ingest_one_media(meta, services=services, force=False)
           if not segs:
@@ -363,13 +409,24 @@ def run_sync_cycle(
     services: ServiceConfig,
     db_path: Path = DEFAULT_PROD_DB,
     blocking_lock: bool = True,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
   with acquire_sync_flock(blocking=blocking_lock) as acquired:
     if not acquired:
       log.info("Sync already running; skipping")
       return {"skipped_locked": True, "new_videos": 0, "embedded_segments": 0}
-    download_new_channel_videos(db_path=db_path, cookies_file=services.cookies_file)
-    return index_unindexed_videos(services=services, db_path=db_path)
+    download_new_channel_videos(
+        db_path=db_path,
+        cookies_file=services.cookies_file,
+        cancel_event=cancel_event,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+      return {"cancelled": True, "new_videos": 0, "embedded_segments": 0}
+    return index_unindexed_videos(
+        services=services,
+        db_path=db_path,
+        cancel_event=cancel_event,
+    )
 
 
 def main():

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 from pathlib import Path
+import threading
 from typing import Literal
 
 import discord
@@ -39,7 +40,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 
 log = logging.getLogger("omo_bot")
 
-SAFE_YT_URL_RE = re.compile(r"^https://youtu\.be/[A-Za-z0-9_-]{11}(?:\?t=[0-9]{1,6})?$")
+SAFE_YT_URL_RE = re.compile(r"^https://youtu\.be/[A-Za-z0-9_-]{11}(?:\?t=[0-9]{1,6})?\Z")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
 URL_SCHEME_DEFANG_RE = re.compile(r"(?i)\b(https?://|steam://|discord://|mailto:|tel:)")
@@ -100,11 +101,20 @@ def _clean_log_text(raw: str, max_len: int = 140) -> str:
   return (cleaned[:max_len - 3] + "...") if len(cleaned) > max_len else cleaned
 
 
+def _is_lexical_only_hit(hit: dict) -> bool:
+  sim = hit.get("similarity")
+  if sim is None:
+    return hit.get("dense_score") in (None, 0, 0.0)
+  if float(sim) <= 0.0 and hit.get("matched_field") == "fts":
+    return True
+  return False
+
+
 def _hit_display_score(hit: dict) -> float:
-  sim = float(hit.get("similarity") or 0.0)
-  if sim <= 0.0:
-    sim = float(hit.get("dense_score") or hit.get("hybrid_score") or 0.0)
-  return sim
+  sim = hit.get("similarity")
+  if sim is not None and (float(sim) > 0.0 or not _is_lexical_only_hit(hit)):
+    return float(sim)
+  return float(hit.get("dense_score") or hit.get("hybrid_score") or 0.0)
 
 
 def format_query_log_line(user_name: str, user_id: int | str, query: str, scope: str,
@@ -116,32 +126,36 @@ def format_query_log_line(user_name: str, user_id: int | str, query: str, scope:
   if not valid_hits:
     return f"{u_clean} ({user_id}) searched {q_clean!r}{filt_part} -> no hits"
   top = valid_hits[0]
+  metric = "lexical" if _is_lexical_only_hit(top) else "cosine"
   score = _hit_display_score(top)
-  return f"{u_clean} ({user_id}) searched {q_clean!r}{filt_part} -> {top['url']} cosine={score:.3f}"
+  return (f"{u_clean} ({user_id}) searched {q_clean!r}{filt_part} "
+          f"-> {top['url']} {metric}={score:.3f}")
 
 
-def _format_hit_line(hit: dict, suppress_embed: bool) -> str:
+def _format_hit_line(hit: dict, suppress_embed: bool, *, bold_title: bool = True) -> str:
   """
     Formats a single hit as:
-      [**<title>**](<link>) (<date> <video/stream/short>) @ `<time>` *(cosine <similarity>)*
-    Discord unfurls `[**title**](url)` for the #1 hit, while `[**title**](<url>)`
-    suppresses extra embeds for the 'See also' items.
+      [**<title>**](<link>) `<time>` - <date> <video/stream/short> *(cosine <similarity>)*
+    Discord unfurls `[**title**](url)` for the #1 hit, while `[title](<url>)`
+    suppresses extra embeds and unbolds titles for the 'See also' items.
     """
   title = _safe_inline_text(hit.get("title") or "Untitled", max_len=125, for_link_label=True)
   date = _safe_inline_text(hit.get("upload_date") or "", max_len=20)
   kind = hit.get("kind") if hit.get("kind") in ("video", "stream", "short") else "video"
-  meta_paren = f"({date} {kind})" if date else f"({kind})"
+  meta = f"{date} {kind}" if date else f"{kind}"
 
-  ts_raw = re.sub(r"[^0-9:]", "", str(hit.get("timestamp_str") or "")) or "00:00"
-  ts_part = f" @ `{ts_raw}`"
+  ts_raw = re.sub(r"[^0-9:]", "", str(hit.get("timestamp_str") or ""))
+  ts_part = f" `{ts_raw}`" if (ts_raw and re.search(r"[1-9]", ts_raw)) else ""
 
   url = hit["url"]
   url_target = f"<{url}>" if suppress_embed else url
-  linked_title = f"[**{title}**]({url_target})"
+  label = f"**{title}**" if bold_title else title
+  linked_title = f"[{label}]({url_target})"
 
-  score_part = f"*(cosine {_hit_display_score(hit):.3f})*"
+  score_part = ("*(lexical)*"
+                if _is_lexical_only_hit(hit) else f"*(cosine {_hit_display_score(hit):.3f})*")
 
-  return f"{linked_title} {meta_paren}{ts_part} {score_part}"
+  return f"{linked_title}{ts_part} - {meta} {score_part}"
 
 
 def format_discord_search_reply(
@@ -155,7 +169,7 @@ def format_discord_search_reply(
       - #1 result is always shown (even if below `min_similarity`) using `[**title**](url)`
         so Discord unfurls one inline YouTube player.
       - Up to 3 remaining results with similarity >= `min_similarity` appear under `-# See also`
-        with `[**title**](<url>)` so extra embeds are suppressed.
+        as `-# [title](<url>) ...` subtext lines with extra embeds suppressed.
     """
   url_valid = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
 
@@ -169,10 +183,9 @@ def format_discord_search_reply(
   top_hit = url_valid[0]
   see_also_hits = []
   for h in url_valid[1:]:
-    if "similarity" in h:
-      sim = float(h.get("similarity") or 0.0)
-      if sim > 0.0 and sim < min_similarity:
-        continue
+    sim = h.get("similarity")
+    if sim is not None and not _is_lexical_only_hit(h) and float(sim) < min_similarity:
+      continue
     see_also_hits.append(h)
 
   lines: list[str] = [
@@ -181,13 +194,18 @@ def format_discord_search_reply(
   ]
 
   if see_also_hits:
-    lines.append("")
-    lines.append("-# See also")
+    header_cost = len("\n-# See also\n")
+    base_len = sum(len(x) + 1 for x in lines) + header_cost
+    bullets: list[str] = []
     for h in see_also_hits:
-      bullet = f"- {_format_hit_line(h, suppress_embed=True)}"
-      if sum(len(x) + 1 for x in lines) + len(bullet) > DISCORD_MAX_CHARS:
+      bullet = f"-# {_format_hit_line(h, suppress_embed=True, bold_title=False)}"
+      if base_len + sum(len(b) + 1 for b in bullets) + len(bullet) > DISCORD_MAX_CHARS:
         break
-      lines.append(bullet)
+      bullets.append(bullet)
+    if bullets:
+      lines.append("")
+      lines.append("-# See also")
+      lines.extend(bullets)
 
   return "\n".join(lines)[:DISCORD_MAX_CHARS]
 
@@ -209,6 +227,7 @@ class OmoSearchBot(discord.Client):
     )
     self._sync_task: asyncio.Task | None = None
     self._sync_lock = asyncio.Lock()
+    self._shutdown_event = threading.Event()
 
   async def setup_hook(self) -> None:
     try:
@@ -225,6 +244,7 @@ class OmoSearchBot(discord.Client):
     self._sync_task = asyncio.create_task(self._periodic_sync_loop())
 
   async def close(self) -> None:
+    self._shutdown_event.set()
     if self._sync_task is not None:
       self._sync_task.cancel()
       try:
@@ -242,26 +262,33 @@ class OmoSearchBot(discord.Client):
     services = self.services
     await self.wait_until_ready()
     loop = asyncio.get_running_loop()
-    while not self.is_closed():
+    while not self.is_closed() and not self._shutdown_event.is_set():
       await asyncio.sleep(SYNC_INTERVAL_SECONDS)
       async with self._sync_lock:
+        cancelled = False
         try:
           log.info("Starting 12h sync...")
           stats = await loop.run_in_executor(
               self._sync_executor,
               lambda: run_sync_cycle(
-                  services=services, db_path=self.engine.db_path, blocking_lock=False),
+                  services=services,
+                  db_path=self.engine.db_path,
+                  blocking_lock=False,
+                  cancel_event=self._shutdown_event,
+              ),
           )
           log.info("Sync complete: %s", stats)
         except asyncio.CancelledError:
+          cancelled = True
           raise
         except Exception as e:
           log.error("Sync error (%s): %s", type(e).__name__, e)
         finally:
-          try:
-            await asyncio.to_thread(self.engine.reload_if_changed)
-          except Exception as e:
-            log.error("Reload error: %s", e)
+          if not cancelled and not self._shutdown_event.is_set():
+            try:
+              await asyncio.to_thread(self.engine.reload_if_changed)
+            except Exception as e:
+              log.error("Reload error: %s", e)
 
 
 def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
@@ -336,16 +363,17 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
   async def on_app_command_error(interaction: discord.Interaction,
                                  error: app_commands.AppCommandError) -> None:
     if isinstance(error, app_commands.CommandOnCooldown):
-      try:
-        msg = f"Slow down — try again in {error.retry_after:.1f}s."
-        if not interaction.response.is_done():
-          await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
-        else:
-          await interaction.followup.send(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
-      except discord.HTTPException:
-        pass
-      return
-    log.error("AppCommandError: %s: %s", type(error).__name__, error)
+      msg = f"Slow down — try again in {error.retry_after:.1f}s."
+    else:
+      log.error("AppCommandError: %s: %s", type(error).__name__, error)
+      msg = "Search is temporarily unavailable. Try again in a moment."
+    try:
+      if not interaction.response.is_done():
+        await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
+      else:
+        await interaction.followup.send(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
+    except discord.HTTPException:
+      pass
 
   return bot
 
