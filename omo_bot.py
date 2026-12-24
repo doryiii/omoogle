@@ -199,7 +199,10 @@ class OmoSearchBot(discord.Client):
     self.tree = app_commands.CommandTree(self)
     self.engine = engine
     self.services = services
-    self.search_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
+    self._search_executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=MAX_CONCURRENT_SEARCHES,
+        thread_name_prefix=f"{SLASH_COMMAND_NAME}-search",
+    )
     self._sync_executor = concurrent.futures.ThreadPoolExecutor(
         max_workers=1,
         thread_name_prefix=f"{SLASH_COMMAND_NAME}-sync",
@@ -228,6 +231,7 @@ class OmoSearchBot(discord.Client):
         await self._sync_task
       except asyncio.CancelledError:
         pass
+    self._search_executor.shutdown(wait=False, cancel_futures=True)
     self._sync_executor.shutdown(wait=False, cancel_futures=True)
     self.engine.evie_client.close()
     await super().close()
@@ -296,18 +300,19 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
     search_failed = False
     try:
       allowed_kinds = SCOPE_TO_KINDS.get(filter)
-
-      async def _run_bounded():
-        async with bot.search_semaphore:
-          return await asyncio.to_thread(
-              bot.engine.search,
-              trimmed_q,
-              n=MAX_RESULTS_COUNT,
-              allowed_kinds=allowed_kinds,
-              max_per_video=1,
-          )
-
-      hits = await asyncio.wait_for(_run_bounded(), timeout=SEARCH_TIMEOUT_SECONDS)
+      loop = asyncio.get_running_loop()
+      hits = await asyncio.wait_for(
+          loop.run_in_executor(
+              bot._search_executor,
+              lambda: bot.engine.search(
+                  trimmed_q,
+                  n=MAX_RESULTS_COUNT,
+                  allowed_kinds=allowed_kinds,
+                  max_per_video=1,
+              ),
+          ),
+          timeout=SEARCH_TIMEOUT_SECONDS,
+      )
       log.info(
           "%s",
           format_query_log_line(str(interaction.user), interaction.user.id, trimmed_q, filter,

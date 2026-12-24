@@ -7,9 +7,11 @@ and minimal-permission /omo Discord bot formatting.
 
 from __future__ import annotations
 
+import concurrent.futures
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 import wave
 from pathlib import Path
@@ -554,6 +556,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
     self.assertFalse(bot.allowed_mentions.everyone)
     self.assertFalse(bot.allowed_mentions.users)
     self.assertFalse(bot.allowed_mentions.roles)
+    bot._search_executor.shutdown(wait=False)
     bot._sync_executor.shutdown(wait=False)
 
   def test_zero_byte_db_upsert_pruning_diacritics_and_lexical_fallback(self):
@@ -888,6 +891,44 @@ class TestOmoMediaAndBot(unittest.TestCase):
         self.assertIsNotNone(m, f"FILENAME_RE failed on {vid_fn.name!r}")
         self.assertEqual(m.group("id"), "vtPOAjYtm0w")
         self.assertEqual(vid_fn.with_suffix(".info.json").name, json_fn.name)
+
+  def test_concurrent_reload_if_changed_coalesces_stampede(self):
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+      tmp_db = Path(tf.name)
+    try:
+      eng = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
+      conn = sqlite3.connect(str(tmp_db))
+      conn.execute("INSERT INTO videos (video_id, kind, duration_s) "
+                   "VALUES ('vtPOAjYtm0w', 'short', 10.0)")
+      conn.commit()
+      conn.close()
+
+      reload_calls = 0
+      orig_reload = eng._reload_unlocked
+      barrier = threading.Barrier(6)
+
+      def _counted_reload():
+        nonlocal reload_calls
+        reload_calls += 1
+        orig_reload()
+
+      eng._reload_unlocked = _counted_reload
+
+      def _worker():
+        barrier.wait()
+        return eng.reload_if_changed()
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_worker) for _ in range(6)]
+        outcomes = [f.result() for f in futs]
+
+      self.assertEqual(reload_calls, 1)
+      self.assertEqual(outcomes.count(True), 1)
+      self.assertIn("vtPOAjYtm0w", eng.videos)
+      eng.evie_client.close()
+    finally:
+      for ext in ("", "-wal", "-shm"):
+        Path(str(tmp_db) + ext).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -153,7 +153,7 @@ def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
   wal_path = Path(str(db_path) + "-wal")
   try:
     wst = wal_path.stat()
-    wal_sig = (wst.st_mtime_ns, wst.st_size)
+    wal_sig = (wst.st_mtime_ns, wst.st_size) if wst.st_size > 0 else (0, 0)
   except OSError:
     wal_sig = (0, 0)
   return (*db_sig, *wal_sig)
@@ -878,6 +878,7 @@ class OmoHybridSearchEngine:
   def __init__(self, db_path: Path | str, omnievie_url: str):
     self.db_path = Path(db_path)
     self._lock = threading.RLock()
+    self._reload_lock = threading.RLock()
     self.evie_client = OmniEVIEClient(omnievie_url)
     self._loaded_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
 
@@ -898,14 +899,23 @@ class OmoHybridSearchEngine:
     self.reload()
 
   def reload_if_changed(self) -> bool:
-    sig = _db_file_signature(self.db_path)
     with self._lock:
-      if sig == self._loaded_sig:
-        return False
-    self.reload()
-    return True
+      loaded_sig = self._loaded_sig
+    if _db_file_signature(self.db_path) == loaded_sig:
+      return False
+
+    with self._reload_lock:
+      with self._lock:
+        if _db_file_signature(self.db_path) == self._loaded_sig:
+          return False
+      self._reload_unlocked()
+      return True
 
   def reload(self) -> None:
+    with self._reload_lock:
+      self._reload_unlocked()
+
+  def _reload_unlocked(self) -> None:
     t0 = time.time()
     if not self.db_path.exists() or self.db_path.stat().st_size == 0:
       conn_init = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -914,12 +924,12 @@ class OmoHybridSearchEngine:
       finally:
         conn_init.close()
 
-    sig_before = _db_file_signature(self.db_path)
     conn = sqlite3.connect(_sqlite_ro_uri(self.db_path), uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
       cur = conn.cursor()
       cur.execute("BEGIN")
+      sig_at_begin = _db_file_signature(self.db_path)
       videos = {}
       for r in cur.execute("SELECT * FROM videos").fetchall():
         vid = str(r["video_id"] or "")
@@ -930,8 +940,11 @@ class OmoHybridSearchEngine:
           "SELECT seg_id, field, modality, k, codes_i8, cluster_spans_json, group_times_json "
           "FROM evie_records ORDER BY seg_id ASC").fetchall()
       conn.rollback()
+      sig_before_close = _db_file_signature(self.db_path)
     finally:
       conn.close()
+    sig_after_close = _db_file_signature(self.db_path)
+    loaded_sig = sig_after_close if sig_before_close == sig_at_begin else sig_at_begin
 
     segments: dict[int, dict] = {}
     seg_ids_list: list[int] = []
@@ -1006,7 +1019,7 @@ class OmoHybridSearchEngine:
       self.evie_is_video = is_vid[:keep]
       self.evie_loc_meta = loc_meta
       self.seg_pos_to_vis_rec = seg_pos_to_vis_rec
-      self._loaded_sig = sig_before
+      self._loaded_sig = loaded_sig
 
     log.info(
         "Loaded %d segments (%d vector records) in %.1f ms",
