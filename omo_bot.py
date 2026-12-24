@@ -42,9 +42,10 @@ log = logging.getLogger("omo_bot")
 SAFE_YT_URL_RE = re.compile(r"^https://youtu\.be/[A-Za-z0-9_-]{11}(?:\?t=[0-9]{1,6})?$")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
-URL_SCHEME_DEFANG_RE = re.compile(r"(?i)\b(https?|steam|discord)://")
-INVITE_DEFANG_RE = re.compile(r"(?i)\b(discord\.gg|discordapp\.com/invite)/")
-UNESCAPED_BRACKET_RE = re.compile(r"(?<!\\)([\[\]])")
+URL_SCHEME_DEFANG_RE = re.compile(r"(?i)\b(https?://|steam://|discord://|mailto:|tel:)")
+INVITE_DEFANG_RE = re.compile(r"(?i)\b(discord\.gg|discord(?:app)?\.com/invite|discord\.gift)/")
+INLINE_MD_ESCAPE_RE = re.compile(r"([\\*_~`|\[\]])")
+LINK_LABEL_MD_ESCAPE_RE = re.compile(r"([\\*_~`|])")
 
 SCOPE_TO_KINDS: dict[str, set[str] | None] = {
     "all": None,
@@ -54,26 +55,41 @@ SCOPE_TO_KINDS: dict[str, set[str] | None] = {
 }
 
 
-def _safe_inline_text(raw: str, max_len: int = 160, *, for_link_label: bool = False) -> str:
-  """
-    Strips control/bidi/line-break chars, escapes Discord markdown/mentions, and defangs
-    embedded URLs/invites. When `for_link_label=True`, converts ASCII `[` / `]` to `［` / `］`
-    so `[tag]` in titles never breaks Discord's `[**label**](url)` masked-link parser.
-    """
+def _defang_links(text: str) -> str:
+  defanged = URL_SCHEME_DEFANG_RE.sub(lambda m: f"{m.group(1)}\u200b", text)
+  return INVITE_DEFANG_RE.sub(lambda m: f"{m.group(1)}/\u200b", defanged)
+
+
+def _clean_inline_base(raw: str, max_len: int) -> str:
   cleaned = CONTROL_AND_BIDI_RE.sub(" ", str(raw or ""))
-  if for_link_label:
-    cleaned = cleaned.replace("[", "［").replace("]", "］")
-  cleaned = cleaned.replace("<", "‹").replace(">", "›")
   cleaned = re.sub(r"\s+", " ", cleaned).strip()
   if len(cleaned) > max_len:
     cleaned = cleaned[:max_len - 3].rstrip() + "..."
-  escaped = discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned),
-                                          ignore_links=False)
-  if not for_link_label:
-    escaped = UNESCAPED_BRACKET_RE.sub(r"\\\1", escaped)
-  escaped = URL_SCHEME_DEFANG_RE.sub(lambda m: f"{m.group(1)}://\u200b", escaped)
-  escaped = INVITE_DEFANG_RE.sub(lambda m: f"{m.group(1)}/\u200b", escaped)
-  return escaped
+  return cleaned
+
+
+def _safe_code_span_text(raw: str, max_len: int = 120) -> str:
+  """Sanitizes text placed inside a single-backtick Discord inline code span."""
+  cleaned = _clean_inline_base(str(raw or "").replace("`", "ˋ"), max_len=max_len)
+  if not cleaned:
+    return " "
+  return _defang_links(discord.utils.escape_mentions(cleaned))
+
+
+def _safe_inline_text(raw: str, max_len: int = 160, *, for_link_label: bool = False) -> str:
+  """
+    Strips control/bidi/line-break chars, escapes Discord markdown/mentions in one pass, and
+    defangs embedded URLs/invites. When `for_link_label=True`, converts ASCII `[` / `]` to
+    `［` / `］` so `[tag]` in titles never breaks Discord's `[**label**](url)` masked-link parser.
+    """
+  cleaned = str(raw or "")
+  if for_link_label:
+    cleaned = cleaned.replace("[", "［").replace("]", "］")
+  cleaned = cleaned.replace("<", "‹").replace(">", "›")
+  cleaned = _clean_inline_base(cleaned, max_len=max_len)
+  escaped = discord.utils.escape_mentions(cleaned)
+  esc_re = LINK_LABEL_MD_ESCAPE_RE if for_link_label else INLINE_MD_ESCAPE_RE
+  return _defang_links(esc_re.sub(r"\\\1", escaped))
 
 
 def _clean_log_text(raw: str, max_len: int = 140) -> str:
@@ -141,12 +157,14 @@ def format_discord_search_reply(
       - Up to 3 remaining results with similarity >= `min_similarity` appear under `-# See also`
         with `[**title**](<url>)` so extra embeds are suppressed.
     """
-  safe_q = _safe_inline_text(query, max_len=120)
   url_valid = [h for h in hits if SAFE_YT_URL_RE.match(str(h.get("url") or ""))]
 
   if not url_valid:
+    safe_q_prose = _safe_inline_text(query, max_len=120)
     scope_note = f" (filter: {scope})" if scope != "all" else ""
-    return f"No results for {safe_q}{scope_note}."
+    return f"No results for {safe_q_prose}{scope_note}."
+
+  safe_q_code = _safe_code_span_text(query, max_len=120)
 
   top_hit = url_valid[0]
   see_also_hits = []
@@ -158,7 +176,7 @@ def format_discord_search_reply(
     see_also_hits.append(h)
 
   lines: list[str] = [
-      f"Query: `{safe_q}`",
+      f"Query: `{safe_q_code}`",
       _format_hit_line(top_hit, suppress_embed=False),
   ]
 

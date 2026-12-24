@@ -23,6 +23,7 @@ from omo_bot import (
     OmoSearchBot,
     SCOPE_TO_KINDS,
     SYNC_INTERVAL_HOURS,
+    _safe_code_span_text,
     _safe_inline_text,
     format_discord_search_reply,
     format_query_log_line,
@@ -345,19 +346,31 @@ class TestOmoMediaAndBot(unittest.TestCase):
     clean_t = _safe_inline_text("How To Clean Your Thinkpad! (and make pizza?)")
     self.assertEqual(clean_t, "How To Clean Your Thinkpad! (and make pizza?)")
 
-    # Nested & multiple masked links have EVERY '[' and ']' escaped with a single '\' (never '\\[')
+    # Nested, greedy-spanning, and backslash-prefixed links have EVERY '[' and ']' escaped
+    # with an odd number of backslashes so Discord never parses an active masked link
     for attack in [
         "[Click](https://evil.example)",
         "[[Free Nitro](https://evil.example)]",
         "[a](b) [Click](https://evil.example)",
+        r"\[Click\](https://evil.example)",
+        r"[a] ` **BOLD** ||SPOILER|| \\[Click\\](https://evil.example) ` (b)",
     ]:
       safe = _safe_inline_text(attack)
-      self.assertNotIn(r"\\[", safe)
-      # Every '[' and ']' must be preceded by '\'
       for i, ch in enumerate(safe):
         if ch in "[]":
-          self.assertTrue(i > 0 and safe[i - 1] == "\\", f"Unescaped {ch!r} in {safe!r}")
+          bs_count = 0
+          k = i - 1
+          while k >= 0 and safe[k] == "\\":
+            bs_count += 1
+            k -= 1
+          self.assertEqual(bs_count % 2, 1, f"Unescaped {ch!r} in {safe!r}")
       self.assertIn("https://\u200bevil.example", safe)
+
+    # Inline code span sanitizer keeps benign punctuation clean and blocks backtick breakout
+    self.assertEqual(_safe_code_span_text("clean_thinkpad [x220]"), "clean_thinkpad [x220]")
+    code_span_attack = _safe_code_span_text("don`t ` **BOLD** discord.com/invite/abc")
+    self.assertNotIn("`", code_span_attack)
+    self.assertIn("discord.com/invite/\u200babc", code_span_attack)
 
     hits = [
         {
@@ -438,11 +451,24 @@ class TestOmoMediaAndBot(unittest.TestCase):
         "dory FAKE (42) searched 'taco spoof' -> https://youtu.be/WRviGXwe65I?t=42 cosine=0.812",
     )
 
-    no_hit_msg = format_discord_search_reply("@everyone [[Nitro](https://evil.tld)] discord.gg/xyz",
-                                             [])
+    # Queries with underscores/backticks render cleanly without breaking #1 masked link
+    punct_msg = format_discord_search_reply("clean_thinkpad don`t discord.com/invite/xyz",
+                                            [hits[0]])
+    self.assertTrue(
+        punct_msg.startswith("Query: `clean_thinkpad donˋt discord.com/invite/\u200bxyz`\n"))
+    self.assertIn(
+        "[**How To Clean Your Thinkpad! (and make pizza?)**](https://youtu.be/WRviGXwe65I?t=42)",
+        punct_msg)
+
+    no_hit_msg = format_discord_search_reply(
+        "@everyone [[Nitro](https://evil.tld)] discord.gg/xyz discord.com/invite/abc mailto:a@b.co",
+        [],
+    )
     self.assertIn("@\u200beveryone", no_hit_msg)
     self.assertIn("https://\u200bevil.tld", no_hit_msg)
     self.assertIn("discord.gg/\u200bxyz", no_hit_msg)
+    self.assertIn("discord.com/invite/\u200babc", no_hit_msg)
+    self.assertIn("mailto:\u200ba@b.co", no_hit_msg)
 
     class DummyClient:
 
