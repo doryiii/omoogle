@@ -52,443 +52,592 @@ from sync_channel import seed_download_archive
 
 
 class TestOmoMediaAndBot(unittest.TestCase):
-    def test_normalize_title_and_hashtags(self):
-        raw = "How To Clean Your Thinkpad! (and make pizza？) #thinkpad #tech #vtuber"
-        clean, tags = normalize_title(raw)
-        self.assertEqual(clean, "How To Clean Your Thinkpad! (and make pizza?)")
-        self.assertEqual(tags, ["thinkpad", "tech", "vtuber"])
 
-    def test_pts_time_regex_handles_negative_and_scientific(self):
-        stderr = "pts_time:-0.023 pos:10\npts_time:1.25e-04\npts_time:142.85"
-        matches = [float(x) for x in PTS_TIME_RE.findall(stderr)]
-        self.assertEqual(len(matches), 3)
-        self.assertAlmostEqual(matches[0], -0.023)
-        self.assertAlmostEqual(matches[1], 1.25e-4)
-        self.assertAlmostEqual(matches[2], 142.85)
+  def test_normalize_title_and_hashtags(self):
+    raw = "How To Clean Your Thinkpad! (and make pizza？) #thinkpad #tech #vtuber"
+    clean, tags = normalize_title(raw)
+    self.assertEqual(clean, "How To Clean Your Thinkpad! (and make pizza?)")
+    self.assertEqual(tags, ["thinkpad", "tech", "vtuber"])
 
-    def test_probe_duration_file_protocol_on_special_filenames(self):
-        shorts_dir = VIDS_ROOT / "shorts"
-        if not shorts_dir.exists():
-            self.skipTest("vids/shorts not present")
-        sample = next(shorts_dir.glob("*#*.webm"), None)
-        if sample is None:
-            self.skipTest("no #hashtag short sample")
-        dur = probe_duration(sample)
-        self.assertGreater(dur, 5.0)
-        self.assertLess(dur, 300.0)
+  def test_pts_time_regex_handles_negative_and_scientific(self):
+    stderr = "pts_time:-0.023 pos:10\npts_time:1.25e-04\npts_time:142.85"
+    matches = [float(x) for x in PTS_TIME_RE.findall(stderr)]
+    self.assertEqual(len(matches), 3)
+    self.assertAlmostEqual(matches[0], -0.023)
+    self.assertAlmostEqual(matches[1], 1.25e-4)
+    self.assertAlmostEqual(matches[2], 142.85)
 
-    def test_resolve_safe_frame_path_blocks_traversal_and_non_jpeg(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            froot = Path(tmp) / "frames"
-            vdir = froot / "vtPOAjYtm0w"
-            vdir.mkdir(parents=True)
-            good_jpg = vdir / "kf_00000_000000.jpg"
-            Image.new("RGB", (32, 32), (10, 20, 30)).save(good_jpg, format="JPEG")
+  def test_probe_duration_file_protocol_on_special_filenames(self):
+    shorts_dir = VIDS_ROOT / "shorts"
+    if not shorts_dir.exists():
+      self.skipTest("vids/shorts not present")
+    sample = next(shorts_dir.glob("*#*.webm"), None)
+    if sample is None:
+      self.skipTest("no #hashtag short sample")
+    dur = probe_duration(sample)
+    self.assertGreater(dur, 5.0)
+    self.assertLess(dur, 300.0)
 
-            outside_jpg = Path(tmp) / "secret.jpg"
-            outside_jpg.write_bytes(b"secret")
-            bad_txt = vdir / "secret.txt"
-            bad_txt.write_text("nope")
-            sym_jpg = vdir / "link.jpg"
-            sym_jpg.symlink_to(outside_jpg)
+  def test_resolve_safe_frame_path_blocks_traversal_and_non_jpeg(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      froot = Path(tmp) / "frames"
+      vdir = froot / "vtPOAjYtm0w"
+      vdir.mkdir(parents=True)
+      good_jpg = vdir / "kf_00000_000000.jpg"
+      Image.new("RGB", (32, 32), (10, 20, 30)).save(good_jpg, format="JPEG")
 
-            self.assertEqual(resolve_safe_frame_path(good_jpg, frames_root=froot), good_jpg.resolve())
-            self.assertIsNone(resolve_safe_frame_path(outside_jpg, frames_root=froot))
-            self.assertIsNone(resolve_safe_frame_path(vdir / "../secret.jpg", frames_root=froot))
-            self.assertIsNone(resolve_safe_frame_path(bad_txt, frames_root=froot))
-            self.assertIsNone(resolve_safe_frame_path(sym_jpg, frames_root=froot))
-            self.assertIsNone(resolve_safe_frame_path(vdir, frames_root=froot))
+      outside_jpg = Path(tmp) / "secret.jpg"
+      outside_jpg.write_bytes(b"secret")
+      bad_txt = vdir / "secret.txt"
+      bad_txt.write_text("nope")
+      sym_jpg = vdir / "link.jpg"
+      sym_jpg.symlink_to(outside_jpg)
 
-    def test_dhash_similarity_and_difference(self):
-        arr1 = np.tile(np.linspace(0, 255, 128, dtype=np.uint8), (128, 1))
-        arr2 = np.fliplr(arr1)
-        h1 = compute_dhash64(Image.fromarray(arr1))
-        h1_copy = compute_dhash64(Image.fromarray(arr1))
-        h2 = compute_dhash64(Image.fromarray(arr2))
-        self.assertEqual(hamming64(h1, h1_copy), 0)
-        self.assertGreaterEqual(hamming64(h1, h2), 48)
+      self.assertEqual(resolve_safe_frame_path(good_jpg, frames_root=froot), good_jpg.resolve())
+      self.assertIsNone(resolve_safe_frame_path(outside_jpg, frames_root=froot))
+      self.assertIsNone(resolve_safe_frame_path(vdir / "../secret.jpg", frames_root=froot))
+      self.assertIsNone(resolve_safe_frame_path(bad_txt, frames_root=froot))
+      self.assertIsNone(resolve_safe_frame_path(sym_jpg, frames_root=froot))
+      self.assertIsNone(resolve_safe_frame_path(vdir, frames_root=froot))
 
-    def test_build_video_segments_short_vs_long(self):
-        short_meta = VideoMeta(
-            video_id="vtPOAjYtm0w",
-            path=Path("/tmp/fake.webm"),
-            upload_date="2025-05-22",
-            raw_title="Small Phone",
-            clean_title="Small Phone",
-            hashtags=["xperia"],
-            kind="short",
-            duration_s=38.5,
-        )
-        asr_short = {
-            "text": "Look at the Sony Xperia XZ2 Compact.",
-            "words": [
-                {"word": "Sony", "start": 10.0, "end": 10.4},
-                {"word": "Xperia", "start": 10.4, "end": 10.9},
-            ],
-        }
-        segs_s = build_video_segments(short_meta, asr_short, [{"t": 5.0, "file": "a.jpg", "novelty": 64}])
-        self.assertEqual(len(segs_s), 1)
-        self.assertEqual(segs_s[0]["start_s"], 0.0)
+  def test_dhash_similarity_and_difference(self):
+    arr1 = np.tile(np.linspace(0, 255, 128, dtype=np.uint8), (128, 1))
+    arr2 = np.fliplr(arr1)
+    h1 = compute_dhash64(Image.fromarray(arr1))
+    h1_copy = compute_dhash64(Image.fromarray(arr1))
+    h2 = compute_dhash64(Image.fromarray(arr2))
+    self.assertEqual(hamming64(h1, h1_copy), 0)
+    self.assertGreaterEqual(hamming64(h1, h2), 48)
 
-        long_meta = VideoMeta(
-            video_id="WRviGXwe65I",
-            path=Path("/tmp/long.mkv"),
-            upload_date="2026-08-08",
-            raw_title="Clean Thinkpad",
-            clean_title="Clean Thinkpad",
-            hashtags=[],
-            kind="video",
-            duration_s=180.0,
-        )
-        words = [
-            {"word": "First", "start": 32.0, "end": 32.5},
-            {"word": "clean", "start": 32.6, "end": 33.0},
-            {"word": "keyboard.", "start": 33.1, "end": 33.8},
-            {"word": "Later", "start": 95.0, "end": 95.5},
-            {"word": "install", "start": 95.6, "end": 96.0},
-            {"word": "Linux.", "start": 96.1, "end": 96.8},
-        ]
-        kfs = [
-            {"t": 5.0, "file": "k0.jpg", "novelty": 64},
-            {"t": 33.0, "file": "k1.jpg", "novelty": 20},
-            {"t": 96.0, "file": "k2.jpg", "novelty": 25},
-        ]
-        segs_l = build_video_segments(long_meta, {"text": "...", "words": words}, kfs)
-        self.assertGreaterEqual(len(segs_l), 3)
-        self.assertEqual(segs_l[0]["start_s"], 0.0)
-        self.assertEqual(segs_l[0]["transcript"], "")
+  def test_build_video_segments_short_vs_long(self):
+    short_meta = VideoMeta(
+        video_id="vtPOAjYtm0w",
+        path=Path("/tmp/fake.webm"),
+        upload_date="2025-05-22",
+        raw_title="Small Phone",
+        clean_title="Small Phone",
+        hashtags=["xperia"],
+        kind="short",
+        duration_s=38.5,
+    )
+    asr_short = {
+        "text":
+            "Look at the Sony Xperia XZ2 Compact.",
+        "words": [
+            {
+                "word": "Sony",
+                "start": 10.0,
+                "end": 10.4
+            },
+            {
+                "word": "Xperia",
+                "start": 10.4,
+                "end": 10.9
+            },
+        ],
+    }
+    segs_s = build_video_segments(short_meta, asr_short, [{
+        "t": 5.0,
+        "file": "a.jpg",
+        "novelty": 64
+    }])
+    self.assertEqual(len(segs_s), 1)
+    self.assertEqual(segs_s[0]["start_s"], 0.0)
 
-    def test_snap_spoken_timestamp_diacritics_and_no_prefix_collisions(self):
-        seg = {
-            "start_s": 100.0,
-            "end_s": 145.0,
-            "words": [
-                {"word": "One", "start": 102.0, "end": 102.3},
-                {"word": "thing", "start": 102.4, "end": 102.8},      # must NOT match 'thinkpad' via 4-char 'thin'
-                {"word": "in", "start": 103.0, "end": 103.2},
-                {"word": "words", "start": 103.3, "end": 103.7},      # must NOT match 'ds' substring
-                {"word": "table", "start": 104.0, "end": 104.5},      # must NOT match 'Blåhaj' fragment 'bl'
-                {"word": "My", "start": 128.0, "end": 128.2},
-                {"word": "Blahaj", "start": 128.5, "end": 129.1},
-                {"word": "loves", "start": 129.2, "end": 129.5},
-                {"word": "ThinkPads.", "start": 129.6, "end": 130.1},
-            ],
-        }
-        # Diacritic query 'Blåhaj thinkpad' folds cleanly and ignores 'thing' / 'table'
-        ts = snap_spoken_timestamp("Blåhaj thinkpad", seg, lead_in_s=2.0)
-        self.assertIsNotNone(ts)
-        self.assertAlmostEqual(ts, 126.5, places=1)
+    long_meta = VideoMeta(
+        video_id="WRviGXwe65I",
+        path=Path("/tmp/long.mkv"),
+        upload_date="2026-08-08",
+        raw_title="Clean Thinkpad",
+        clean_title="Clean Thinkpad",
+        hashtags=[],
+        kind="video",
+        duration_s=180.0,
+    )
+    words = [
+        {
+            "word": "First",
+            "start": 32.0,
+            "end": 32.5
+        },
+        {
+            "word": "clean",
+            "start": 32.6,
+            "end": 33.0
+        },
+        {
+            "word": "keyboard.",
+            "start": 33.1,
+            "end": 33.8
+        },
+        {
+            "word": "Later",
+            "start": 95.0,
+            "end": 95.5
+        },
+        {
+            "word": "install",
+            "start": 95.6,
+            "end": 96.0
+        },
+        {
+            "word": "Linux.",
+            "start": 96.1,
+            "end": 96.8
+        },
+    ]
+    kfs = [
+        {
+            "t": 5.0,
+            "file": "k0.jpg",
+            "novelty": 64
+        },
+        {
+            "t": 33.0,
+            "file": "k1.jpg",
+            "novelty": 20
+        },
+        {
+            "t": 96.0,
+            "file": "k2.jpg",
+            "novelty": 25
+        },
+    ]
+    segs_l = build_video_segments(long_meta, {"text": "...", "words": words}, kfs)
+    self.assertGreaterEqual(len(segs_l), 3)
+    self.assertEqual(segs_l[0]["start_s"], 0.0)
+    self.assertEqual(segs_l[0]["transcript"], "")
 
-        # 'ds' should not match 'words'
-        self.assertIsNone(snap_spoken_timestamp("ds", seg, lead_in_s=2.0))
+  def test_snap_spoken_timestamp_diacritics_and_no_prefix_collisions(self):
+    seg = {
+        "start_s":
+            100.0,
+        "end_s":
+            145.0,
+        "words": [
+            {
+                "word": "One",
+                "start": 102.0,
+                "end": 102.3
+            },
+            {
+                "word": "thing",
+                "start": 102.4,
+                "end": 102.8
+            },  # must NOT match 'thinkpad' via 4-char 'thin'
+            {
+                "word": "in",
+                "start": 103.0,
+                "end": 103.2
+            },
+            {
+                "word": "words",
+                "start": 103.3,
+                "end": 103.7
+            },  # must NOT match 'ds' substring
+            {
+                "word": "table",
+                "start": 104.0,
+                "end": 104.5
+            },  # must NOT match 'Blåhaj' fragment 'bl'
+            {
+                "word": "My",
+                "start": 128.0,
+                "end": 128.2
+            },
+            {
+                "word": "Blahaj",
+                "start": 128.5,
+                "end": 129.1
+            },
+            {
+                "word": "loves",
+                "start": 129.2,
+                "end": 129.5
+            },
+            {
+                "word": "ThinkPads.",
+                "start": 129.6,
+                "end": 130.1
+            },
+        ],
+    }
+    # Diacritic query 'Blåhaj thinkpad' folds cleanly and ignores 'thing' / 'table'
+    ts = snap_spoken_timestamp("Blåhaj thinkpad", seg, lead_in_s=2.0)
+    self.assertIsNotNone(ts)
+    self.assertAlmostEqual(ts, 126.5, places=1)
 
-    def test_localize_evie_clip_timestamp_and_nan_safety(self):
-        codes = np.zeros((3, 64), dtype=np.int8)
-        codes[0, 0] = 127
-        codes[1, 1] = 127
-        codes[2, 2] = 127
-        cluster_spans = [[0, 0], [1, 1], [2, 2]]
-        group_times = [[10.0, 14.0], [20.0, 24.0], [30.0, 34.0]]
+    # 'ds' should not match 'words'
+    self.assertIsNone(snap_spoken_timestamp("ds", seg, lead_in_s=2.0))
 
-        q_vecs = np.zeros((2, 64), dtype=np.float32)
-        q_vecs[0, 1] = 1.0
-        q_vecs[1, 0] = 0.1
-        q_video = {
-            "vectors": q_vecs,
-            "weights": np.array([2.0, 0.5], dtype=np.float32),
-            "content_mask": np.array([True, False]),
-        }
-        loc_t = localize_evie_clip_timestamp(
-            q_video, codes, cluster_spans, group_times, lead_in_s=2.0, seg_start_s=15.0, seg_end_s=35.0
-        )
-        self.assertAlmostEqual(loc_t, 20.0, places=1)
+  def test_localize_evie_clip_timestamp_and_nan_safety(self):
+    codes = np.zeros((3, 64), dtype=np.int8)
+    codes[0, 0] = 127
+    codes[1, 1] = 127
+    codes[2, 2] = 127
+    cluster_spans = [[0, 0], [1, 1], [2, 2]]
+    group_times = [[10.0, 14.0], [20.0, 24.0], [30.0, 34.0]]
 
-        # NaN in query vector returns None safely instead of poisoning argmax
-        q_nan = {**q_video, "vectors": np.full((2, 64), np.nan, dtype=np.float32)}
-        self.assertIsNone(localize_evie_clip_timestamp(q_nan, codes, cluster_spans, group_times))
+    q_vecs = np.zeros((2, 64), dtype=np.float32)
+    q_vecs[0, 1] = 1.0
+    q_vecs[1, 0] = 0.1
+    q_video = {
+        "vectors": q_vecs,
+        "weights": np.array([2.0, 0.5], dtype=np.float32),
+        "content_mask": np.array([True, False]),
+    }
+    loc_t = localize_evie_clip_timestamp(q_video,
+                                         codes,
+                                         cluster_spans,
+                                         group_times,
+                                         lead_in_s=2.0,
+                                         seg_start_s=15.0,
+                                         seg_end_s=35.0)
+    self.assertAlmostEqual(loc_t, 20.0, places=1)
 
-    def test_seed_download_archive_skips_part_files_and_handles_missing_newline(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "shorts").mkdir()
-            (root / "vids").mkdir()
-            arch = root / "download_archive.txt"
-            # Pre-seed without trailing newline
-            arch.write_text("youtube 11111111111", encoding="utf-8")
-            (root / "shorts" / "2025-05-22 - Test Short [vtPOAjYtm0w].webm").write_bytes(b"123")
-            (root / "vids" / "2026-08-08 - Incomplete [dLuJDxs-rIU].f299.mp4.part").write_bytes(b"123")
-            added = seed_download_archive(root, arch)
-            self.assertEqual(added, 1)
-            lines = arch.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(lines, ["youtube 11111111111", "youtube vtPOAjYtm0w"])
-            self.assertEqual(seed_download_archive(root, arch), 0)
+    # NaN in query vector returns None safely instead of poisoning argmax
+    q_nan = {**q_video, "vectors": np.full((2, 64), np.nan, dtype=np.float32)}
+    self.assertIsNone(localize_evie_clip_timestamp(q_nan, codes, cluster_spans, group_times))
 
-    def test_discord_markdown_masked_link_and_url_defang_security(self):
-        self.assertEqual(SYNC_INTERVAL_HOURS, 12.0)
-        self.assertEqual(MAX_RESULTS_COUNT, 4)
-        self.assertEqual(set(SCOPE_TO_KINDS.keys()), {"all", "shorts", "videos", "streams"})
+  def test_seed_download_archive_skips_part_files_and_handles_missing_newline(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      (root / "shorts").mkdir()
+      (root / "vids").mkdir()
+      arch = root / "download_archive.txt"
+      # Pre-seed without trailing newline
+      arch.write_text("youtube 11111111111", encoding="utf-8")
+      (root / "shorts" / "2025-05-22 - Test Short [vtPOAjYtm0w].webm").write_bytes(b"123")
+      (root / "vids" / "2026-08-08 - Incomplete [dLuJDxs-rIU].f299.mp4.part").write_bytes(b"123")
+      added = seed_download_archive(root, arch)
+      self.assertEqual(added, 1)
+      lines = arch.read_text(encoding="utf-8").splitlines()
+      self.assertEqual(lines, ["youtube 11111111111", "youtube vtPOAjYtm0w"])
+      self.assertEqual(seed_download_archive(root, arch), 0)
 
-        # Clean parentheses in legitimate titles (no ugly '\(')
-        clean_t = _safe_inline_text("How To Clean Your Thinkpad! (and make pizza?)")
-        self.assertEqual(clean_t, "How To Clean Your Thinkpad! (and make pizza?)")
+  def test_discord_markdown_masked_link_and_url_defang_security(self):
+    self.assertEqual(SYNC_INTERVAL_HOURS, 12.0)
+    self.assertEqual(MAX_RESULTS_COUNT, 4)
+    self.assertEqual(set(SCOPE_TO_KINDS.keys()), {"all", "shorts", "videos", "streams"})
 
-        # Nested & multiple masked links have EVERY '[' and ']' escaped with a single '\' (never '\\[')
-        for attack in [
-            "[Click](https://evil.example)",
-            "[[Free Nitro](https://evil.example)]",
-            "[a](b) [Click](https://evil.example)",
+    # Clean parentheses in legitimate titles (no ugly '\(')
+    clean_t = _safe_inline_text("How To Clean Your Thinkpad! (and make pizza?)")
+    self.assertEqual(clean_t, "How To Clean Your Thinkpad! (and make pizza?)")
+
+    # Nested & multiple masked links have EVERY '[' and ']' escaped with a single '\' (never '\\[')
+    for attack in [
+        "[Click](https://evil.example)",
+        "[[Free Nitro](https://evil.example)]",
+        "[a](b) [Click](https://evil.example)",
+    ]:
+      safe = _safe_inline_text(attack)
+      self.assertNotIn(r"\\[", safe)
+      # Every '[' and ']' must be preceded by '\'
+      for i, ch in enumerate(safe):
+        if ch in "[]":
+          self.assertTrue(i > 0 and safe[i - 1] == "\\", f"Unescaped {ch!r} in {safe!r}")
+      self.assertIn("https://\u200bevil.example", safe)
+
+    hits = [
+        {
+            "kind": "video",
+            "title": "How To Clean Your Thinkpad! (and make pizza?)",
+            "upload_date": "2026-08-08",
+            "timestamp_s": 42.0,
+            "timestamp_str": format_hhmmss(42.0),
+            "url": "https://youtu.be/WRviGXwe65I?t=42",
+            "topic_summary": "Cleaning a ThinkPad T420/T430.",
+            "similarity": 0.812,
+        },
+        {
+            "kind": "stream",
+            "title": "Lets talk about tech! [ Breakfast and Tech with omo! #2 ]",
+            "upload_date": "2025-12-10",
+            "timestamp_s": 615.0,
+            "timestamp_str": format_hhmmss(615.0),
+            "url": "https://youtu.be/aiVM3Q8tgxE?t=615",
+            "topic_summary": "Morning stream.",
+            "similarity": 0.745,
+        },
+        {
+            # Below 0.50 cosine similarity cutoff -> omitted from 'See also'
+            "kind": "short",
+            "title": "Small Phone, Big Performance, Cheap Price!",
+            "upload_date": "2025-05-22",
+            "timestamp_s": 0.0,
+            "timestamp_str": "00:00",
+            "url": "https://youtu.be/vtPOAjYtm0w",
+            "similarity": 0.464,
+        },
+        {
+            # Malformed/injected URL must be rejected by SAFE_YT_URL_RE
+            "kind": "short",
+            "title": "Bad URL",
+            "upload_date": "2026-12-01",
+            "timestamp_s": 0.0,
+            "timestamp_str": "00:00",
+            "url": "https://youtu.be/bad>\nhttps://evil.example",
+            "similarity": 0.701,
+        },
+    ]
+    # Masked-link labels never contain raw ASCII '[' or ']' that could break [**label**](url)
+    lbl = _safe_inline_text("[[Evil](https://evil.example)]", for_link_label=True)
+    self.assertNotIn("[", lbl)
+    self.assertNotIn("]", lbl)
+
+    msg = format_discord_search_reply("clean thinkpad", hits)
+    expected = (
+        "[**How To Clean Your Thinkpad! (and make pizza?)**](https://youtu.be/WRviGXwe65I?t=42) "
+        "(2026-08-08 video) @ `00:42` *(cosine 0.812)*\n"
+        "\n"
+        "-# See also\n"
+        "- [**Lets talk about tech! ［ Breakfast and Tech with omo! #2 ］**]"
+        "(<https://youtu.be/aiVM3Q8tgxE?t=615>) "
+        "(2025-12-10 stream) @ `10:15` *(cosine 0.745)*")
+    self.assertEqual(msg, expected)
+    self.assertNotIn("Small Phone", msg)
+    self.assertNotIn("T420", msg)
+    self.assertNotIn("evil.example", msg)
+
+    # When only #1 passes the 0.50 cutoff, '-# See also' is omitted completely
+    single_msg = format_discord_search_reply("taco", [hits[0], hits[2]])
+    self.assertNotIn("See also", single_msg)
+
+    # Even if #1 itself is below 0.50, #1 is ALWAYS shown (with no 'See also')
+    low_top_msg = format_discord_search_reply("offtopic", [hits[2], hits[2]])
+    self.assertIn("Small Phone, Big Performance, Cheap Price!", low_top_msg)
+    self.assertIn("*(cosine 0.464)*", low_top_msg)
+    self.assertNotIn("See also", low_top_msg)
+
+    # Per-query log line has user, query, top1 URL + cosine, and strips newline/ANSI injection
+    log_ln = format_query_log_line("dory\n\x1b[31mFAKE", 42, "taco\nspoof", "all", hits)
+    self.assertEqual(
+        log_ln,
+        "dory FAKE (42) searched 'taco spoof' -> https://youtu.be/WRviGXwe65I?t=42 cosine=0.812",
+    )
+
+    no_hit_msg = format_discord_search_reply("@everyone [[Nitro](https://evil.tld)] discord.gg/xyz",
+                                             [])
+    self.assertIn("@\u200beveryone", no_hit_msg)
+    self.assertIn("https://\u200bevil.tld", no_hit_msg)
+    self.assertIn("discord.gg/\u200bxyz", no_hit_msg)
+
+    class DummyClient:
+
+      def close(self):
+        pass
+
+    class DummyEngine:
+      db_path = Path("/tmp/none.db")
+      evie_client = DummyClient()
+
+    bot = OmoSearchBot(engine=DummyEngine())
+    self.assertEqual(bot.intents, discord.Intents.none())
+    self.assertFalse(bot.allowed_mentions.everyone)
+    self.assertFalse(bot.allowed_mentions.users)
+    self.assertFalse(bot.allowed_mentions.roles)
+    bot._sync_executor.shutdown(wait=False)
+
+  def test_zero_byte_db_upsert_pruning_diacritics_and_lexical_fallback(self):
+    # Verify 0-byte existing file initializes cleanly, diacritic FTS works,
+    # re-ingest prunes orphaned trailing segments, and offline :8092 falls back to FTS5
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+      tmp_db = Path(tf.name)
+    try:
+      self.assertEqual(tmp_db.stat().st_size, 0)
+      eng = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
+      self.assertEqual(len(eng.seg_ids), 0)
+
+      meta = VideoMeta(
+          video_id="mcoUZdhohig",
+          path=Path("/tmp/mco.webm"),
+          upload_date="2026-07-18",
+          raw_title="Types of Thinkpad Owners Explained",
+          clean_title="Types of Thinkpad Owners Explained",
+          hashtags=["thinkpad"],
+          kind="video",
+          duration_s=198.0,
+      )
+      conn = sqlite3.connect(str(tmp_db))
+      ensure_omo_schema(conn)
+      # First upsert with 2 segments
+      segs2 = [
+          {
+              "seg_idx": 0,
+              "start_s": 0.0,
+              "end_s": 90.0,
+              "transcript": "Corporate laptops",
+              "words": [],
+              "keyframes": []
+          },
+          {
+              "seg_idx": 1,
+              "start_s": 160.0,
+              "end_s": 198.0,
+              "transcript": "Arch Gentoo Void Linux",
+              "words": [{
+                  "word": "Blahaj",
+                  "start": 194.0,
+                  "end": 194.5
+              }],
+              "keyframes": []
+          },
+      ]
+      vlms2 = [
+          {
+              "on_screen_text": "",
+              "visual_props": "",
+              "topic_summary": "Intro",
+              "search_queries": []
+          },
+          {
+              "on_screen_text": "",
+              "visual_props": "Blahaj shark plushie behind Linux laptop",
+              "topic_summary": "Linux Blahaj stereotype",
+              "search_queries": ["linux blahaj"]
+          },
+      ]
+      upsert_video_and_segments(conn, meta, segs2, vlms2)
+      self.assertEqual(conn.execute("SELECT count(*) FROM segments").fetchone()[0], 2)
+
+      # Re-upsert with 1 segment -> orphaned seg_idx=1 must be pruned!
+      segs1 = [segs2[1] | {"seg_idx": 0}]
+      upsert_video_and_segments(conn, meta, segs1, [vlms2[1]])
+      self.assertEqual(conn.execute("SELECT count(*) FROM segments").fetchone()[0], 1)
+      rebuild_omo_fts(conn)
+      conn.close()
+
+      # Lexical fallback + accented 'Blåhaj' query + max_safe_t clamp (198 - 12 = 186s)
+      toks = extract_query_tokens("Linux Blåhaj Pokémon")
+      self.assertIn("blahaj", [t.lower() for t in toks])
+      self.assertIn("pokemon", [t.lower() for t in toks])
+
+      hits = eng.search("Linux Blåhaj", n=3)
+      self.assertEqual(len(hits), 1)
+      self.assertEqual(hits[0]["video_id"], "mcoUZdhohig")
+      # Word at 194.0 - 2.0 = 192.0, clamped cleanly to max_safe_t = 186.0
+      self.assertAlmostEqual(hits[0]["timestamp_s"], 186.0, places=1)
+      eng.evie_client.close()
+    finally:
+      for ext in ("", "-wal", "-shm"):
+        p = Path(str(tmp_db) + ext)
+        if p.exists():
+          p.unlink()
+
+  def test_fts_operator_safety_and_legacy_schema_migration(self):
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+      tmp_db = Path(tf.name)
+    try:
+      # Seed legacy schema with description, tags, and avg_f16 NOT NULL to test seamless migration
+      conn = sqlite3.connect(str(tmp_db))
+      conn.execute(
+          "CREATE TABLE videos (video_id TEXT PRIMARY KEY, upload_date TEXT, clean_title TEXT, "
+          "raw_title TEXT, hashtags TEXT, kind TEXT, duration_s REAL, path TEXT, "
+          "description TEXT, tags TEXT, indexed_at INTEGER)")
+      conn.execute("CREATE TABLE evie_records (seg_id INTEGER NOT NULL, field TEXT NOT NULL, "
+                   "modality TEXT NOT NULL, k INTEGER NOT NULL, avg_f16 BLOB NOT NULL, "
+                   "codes_i8 BLOB NOT NULL, cluster_spans_json TEXT, group_times_json TEXT, "
+                   "PRIMARY KEY (seg_id, field))")
+      ensure_omo_schema(conn)
+      vcols = {r[1] for r in conn.execute("PRAGMA table_info(videos)").fetchall()}
+      ecols = {r[1] for r in conn.execute("PRAGMA table_info(evie_records)").fetchall()}
+      self.assertNotIn("description", vcols)
+      self.assertNotIn("tags", vcols)
+      self.assertNotIn("avg_f16", ecols)
+
+      meta = VideoMeta(
+          video_id="vtPOAjYtm0w",
+          path=Path("/tmp/v.webm"),
+          upload_date="2025-05-22",
+          raw_title="Panasonic Let's Note レッツノート",
+          clean_title="Panasonic Let's Note レッツノート",
+          hashtags=["thinkpad"],
+          kind="short",
+          duration_s=45.0,
+      )
+      upsert_video_and_segments(
+          conn,
+          meta,
+          [{
+              "seg_idx": 0,
+              "start_s": 0.0,
+              "end_s": 45.0,
+              "transcript": "Blåhaj Pokémon",
+              "words": [],
+              "keyframes": []
+          }],
+          [{
+              "on_screen_text": "",
+              "visual_props": "",
+              "topic_summary": "Laptop review",
+              "search_queries": []
+          }],
+      )
+      rebuild_omo_fts(conn)
+      conn.close()
+
+      engine = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
+      try:
+        for bad_q in [
+            '"unclosed quote OR NEAR(a b) * ^ :', "AND OR NOT () {}", "Blåhaj Pokémon レッツノート"
         ]:
-            safe = _safe_inline_text(attack)
-            self.assertNotIn(r"\\[", safe)
-            # Every '[' and ']' must be preceded by '\'
-            for i, ch in enumerate(safe):
-                if ch in "[]":
-                    self.assertTrue(i > 0 and safe[i - 1] == "\\", f"Unescaped {ch!r} in {safe!r}")
-            self.assertIn("https://\u200bevil.example", safe)
+          porter, trigram, _ = engine._fts_scores(bad_q, engine.segments, engine.videos)
+          self.assertIsInstance(porter, dict)
+          self.assertIsInstance(trigram, dict)
+      finally:
+        engine.evie_client.close()
+    finally:
+      for ext in ("", "-wal", "-shm"):
+        p = Path(str(tmp_db) + ext)
+        if p.exists():
+          p.unlink()
 
-        hits = [
-            {
-                "kind": "video",
-                "title": "How To Clean Your Thinkpad! (and make pizza?)",
-                "upload_date": "2026-08-08",
-                "timestamp_s": 42.0,
-                "timestamp_str": format_hhmmss(42.0),
-                "url": "https://youtu.be/WRviGXwe65I?t=42",
-                "topic_summary": "Cleaning a ThinkPad T420/T430.",
-                "similarity": 0.812,
-            },
-            {
-                "kind": "stream",
-                "title": "Lets talk about tech! [ Breakfast and Tech with omo! #2 ]",
-                "upload_date": "2025-12-10",
-                "timestamp_s": 615.0,
-                "timestamp_str": format_hhmmss(615.0),
-                "url": "https://youtu.be/aiVM3Q8tgxE?t=615",
-                "topic_summary": "Morning stream.",
-                "similarity": 0.745,
-            },
-            {
-                # Below 0.50 cosine similarity cutoff -> omitted from 'See also'
-                "kind": "short",
-                "title": "Small Phone, Big Performance, Cheap Price!",
-                "upload_date": "2025-05-22",
-                "timestamp_s": 0.0,
-                "timestamp_str": "00:00",
-                "url": "https://youtu.be/vtPOAjYtm0w",
-                "similarity": 0.464,
-            },
-            {
-                # Malformed/injected URL must be rejected by SAFE_YT_URL_RE
-                "kind": "short",
-                "title": "Bad URL",
-                "upload_date": "2026-12-01",
-                "timestamp_s": 0.0,
-                "timestamp_str": "00:00",
-                "url": "https://youtu.be/bad>\nhttps://evil.example",
-                "similarity": 0.701,
-            },
-        ]
-        # Masked-link labels never contain raw ASCII '[' or ']' that could break [**label**](url)
-        lbl = _safe_inline_text("[[Evil](https://evil.example)]", for_link_label=True)
-        self.assertNotIn("[", lbl)
-        self.assertNotIn("]", lbl)
+  def test_service_config_flag_validation_and_endpoint_normalization(self):
+    cfg = ServiceConfig(
+        omnievie_url="http://localhost:8092/",
+        crispasr_url="http://localhost:9080",
+        vlm_url="http://localhost:8090/",
+        vlm_model=" gemma-4 ",
+    )
+    self.assertEqual(cfg.omnievie_url, "http://localhost:8092")
+    self.assertEqual(cfg.crispasr_url, "http://localhost:9080/v1/audio/transcriptions")
+    self.assertEqual(cfg.vlm_url, "http://localhost:8090/v1/chat/completions")
+    self.assertEqual(cfg.vlm_model, "gemma-4")
 
-        msg = format_discord_search_reply("clean thinkpad", hits)
-        expected = (
-            "[**How To Clean Your Thinkpad! (and make pizza?)**](https://youtu.be/WRviGXwe65I?t=42) "
-            "(2026-08-08 video) @ `00:42` *(cosine 0.812)*\n"
-            "\n"
-            "-# See also\n"
-            "- [**Lets talk about tech! ［ Breakfast and Tech with omo! #2 ］**](<https://youtu.be/aiVM3Q8tgxE?t=615>) "
-            "(2025-12-10 stream) @ `10:15` *(cosine 0.745)*"
-        )
-        self.assertEqual(msg, expected)
-        self.assertNotIn("Small Phone", msg)
-        self.assertNotIn("T420", msg)
-        self.assertNotIn("evil.example", msg)
+    # Explicit custom paths are preserved as-is
+    cfg2 = ServiceConfig(
+        omnievie_url="https://evie.example.com:8443",
+        crispasr_url="https://asr.example.com/custom/transcribe",
+        vlm_url="https://vlm.example.com/v1/chat/completions",
+        vlm_model="Qwen3-VL",
+    )
+    self.assertEqual(cfg2.crispasr_url, "https://asr.example.com/custom/transcribe")
+    self.assertEqual(cfg2.vlm_url, "https://vlm.example.com/v1/chat/completions")
 
-        # When only #1 passes the 0.50 cutoff, '-# See also' is omitted completely
-        single_msg = format_discord_search_reply("taco", [hits[0], hits[2]])
-        self.assertNotIn("See also", single_msg)
-
-        # Even if #1 itself is below 0.50, #1 is ALWAYS shown (with no 'See also')
-        low_top_msg = format_discord_search_reply("offtopic", [hits[2], hits[2]])
-        self.assertIn("Small Phone, Big Performance, Cheap Price!", low_top_msg)
-        self.assertIn("*(cosine 0.464)*", low_top_msg)
-        self.assertNotIn("See also", low_top_msg)
-
-        # Per-query log line includes user, query, top1 URL + cosine (no title), and strips newline/ANSI injection
-        log_ln = format_query_log_line("dory\n\x1b[31mFAKE", 42, "taco\nspoof", "all", hits)
-        self.assertEqual(
-            log_ln,
-            "dory FAKE (42) searched 'taco spoof' -> https://youtu.be/WRviGXwe65I?t=42 cosine=0.812",
-        )
-
-        no_hit_msg = format_discord_search_reply("@everyone [[Nitro](https://evil.tld)] discord.gg/xyz", [])
-        self.assertIn("@\u200beveryone", no_hit_msg)
-        self.assertIn("https://\u200bevil.tld", no_hit_msg)
-        self.assertIn("discord.gg/\u200bxyz", no_hit_msg)
-
-        class DummyClient:
-            def close(self):
-                pass
-
-        class DummyEngine:
-            db_path = Path("/tmp/none.db")
-            evie_client = DummyClient()
-
-        bot = OmoSearchBot(engine=DummyEngine())
-        self.assertEqual(bot.intents, discord.Intents.none())
-        self.assertFalse(bot.allowed_mentions.everyone)
-        self.assertFalse(bot.allowed_mentions.users)
-        self.assertFalse(bot.allowed_mentions.roles)
-        bot._sync_executor.shutdown(wait=False)
-
-    def test_zero_byte_db_upsert_pruning_diacritics_and_lexical_fallback(self):
-        # Verify 0-byte existing file initializes cleanly, diacritic FTS works,
-        # re-ingest prunes orphaned trailing segments, and offline :8092 falls back to FTS5
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-            tmp_db = Path(tf.name)
-        try:
-            self.assertEqual(tmp_db.stat().st_size, 0)
-            eng = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
-            self.assertEqual(len(eng.seg_ids), 0)
-
-            meta = VideoMeta(
-                video_id="mcoUZdhohig",
-                path=Path("/tmp/mco.webm"),
-                upload_date="2026-07-18",
-                raw_title="Types of Thinkpad Owners Explained",
-                clean_title="Types of Thinkpad Owners Explained",
-                hashtags=["thinkpad"],
-                kind="video",
-                duration_s=198.0,
-            )
-            conn = sqlite3.connect(str(tmp_db))
-            ensure_omo_schema(conn)
-            # First upsert with 2 segments
-            segs2 = [
-                {"seg_idx": 0, "start_s": 0.0, "end_s": 90.0, "transcript": "Corporate laptops", "words": [], "keyframes": []},
-                {"seg_idx": 1, "start_s": 160.0, "end_s": 198.0, "transcript": "Arch Gentoo Void Linux", "words": [{"word": "Blahaj", "start": 194.0, "end": 194.5}], "keyframes": []},
-            ]
-            vlms2 = [
-                {"on_screen_text": "", "visual_props": "", "topic_summary": "Intro", "search_queries": []},
-                {"on_screen_text": "", "visual_props": "Blahaj shark plushie behind Linux laptop", "topic_summary": "Linux Blahaj stereotype", "search_queries": ["linux blahaj"]},
-            ]
-            upsert_video_and_segments(conn, meta, segs2, vlms2)
-            self.assertEqual(conn.execute("SELECT count(*) FROM segments").fetchone()[0], 2)
-
-            # Re-upsert with 1 segment -> orphaned seg_idx=1 must be pruned!
-            segs1 = [segs2[1] | {"seg_idx": 0}]
-            upsert_video_and_segments(conn, meta, segs1, [vlms2[1]])
-            self.assertEqual(conn.execute("SELECT count(*) FROM segments").fetchone()[0], 1)
-            rebuild_omo_fts(conn)
-            conn.close()
-
-            # Lexical fallback when evie_records is empty + accented 'Blåhaj' query + max_safe_t clamp (198 - 12 = 186s)
-            toks = extract_query_tokens("Linux Blåhaj Pokémon")
-            self.assertIn("blahaj", [t.lower() for t in toks])
-            self.assertIn("pokemon", [t.lower() for t in toks])
-
-            hits = eng.search("Linux Blåhaj", n=3)
-            self.assertEqual(len(hits), 1)
-            self.assertEqual(hits[0]["video_id"], "mcoUZdhohig")
-            # word at 194.0 - 2.0 = 192.0, clamped cleanly to max_safe_t = 186.0 (NOT rewound to seg_start 160.0!)
-            self.assertAlmostEqual(hits[0]["timestamp_s"], 186.0, places=1)
-            eng.evie_client.close()
-        finally:
-            for ext in ("", "-wal", "-shm"):
-                p = Path(str(tmp_db) + ext)
-                if p.exists():
-                    p.unlink()
-
-    def test_fts_operator_safety_and_legacy_schema_migration(self):
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-            tmp_db = Path(tf.name)
-        try:
-            # Seed legacy schema with description, tags, and avg_f16 NOT NULL to test seamless migration
-            conn = sqlite3.connect(str(tmp_db))
-            conn.execute(
-                "CREATE TABLE videos (video_id TEXT PRIMARY KEY, upload_date TEXT, clean_title TEXT, "
-                "raw_title TEXT, hashtags TEXT, kind TEXT, duration_s REAL, path TEXT, "
-                "description TEXT, tags TEXT, indexed_at INTEGER)"
-            )
-            conn.execute(
-                "CREATE TABLE evie_records (seg_id INTEGER NOT NULL, field TEXT NOT NULL, modality TEXT NOT NULL, "
-                "k INTEGER NOT NULL, avg_f16 BLOB NOT NULL, codes_i8 BLOB NOT NULL, "
-                "cluster_spans_json TEXT, group_times_json TEXT, PRIMARY KEY (seg_id, field))"
-            )
-            ensure_omo_schema(conn)
-            vcols = {r[1] for r in conn.execute("PRAGMA table_info(videos)").fetchall()}
-            ecols = {r[1] for r in conn.execute("PRAGMA table_info(evie_records)").fetchall()}
-            self.assertNotIn("description", vcols)
-            self.assertNotIn("tags", vcols)
-            self.assertNotIn("avg_f16", ecols)
-
-            meta = VideoMeta(
-                video_id="vtPOAjYtm0w",
-                path=Path("/tmp/v.webm"),
-                upload_date="2025-05-22",
-                raw_title="Panasonic Let's Note レッツノート",
-                clean_title="Panasonic Let's Note レッツノート",
-                hashtags=["thinkpad"],
-                kind="short",
-                duration_s=45.0,
-            )
-            upsert_video_and_segments(
-                conn,
-                meta,
-                [{"seg_idx": 0, "start_s": 0.0, "end_s": 45.0, "transcript": "Blåhaj Pokémon", "words": [], "keyframes": []}],
-                [{"on_screen_text": "", "visual_props": "", "topic_summary": "Laptop review", "search_queries": []}],
-            )
-            rebuild_omo_fts(conn)
-            conn.close()
-
-            engine = OmoHybridSearchEngine(tmp_db, omnievie_url="http://127.0.0.1:9")
-            try:
-                for bad_q in ['"unclosed quote OR NEAR(a b) * ^ :', "AND OR NOT () {}", "Blåhaj Pokémon レッツノート"]:
-                    porter, trigram, _ = engine._fts_scores(bad_q, engine.segments, engine.videos)
-                    self.assertIsInstance(porter, dict)
-                    self.assertIsInstance(trigram, dict)
-            finally:
-                engine.evie_client.close()
-        finally:
-            for ext in ("", "-wal", "-shm"):
-                p = Path(str(tmp_db) + ext)
-                if p.exists():
-                    p.unlink()
-
-    def test_service_config_flag_validation_and_endpoint_normalization(self):
-        cfg = ServiceConfig(
-            omnievie_url="http://localhost:8092/",
-            crispasr_url="http://localhost:9080",
-            vlm_url="http://localhost:8090/",
-            vlm_model=" gemma-4 ",
-        )
-        self.assertEqual(cfg.omnievie_url, "http://localhost:8092")
-        self.assertEqual(cfg.crispasr_url, "http://localhost:9080/v1/audio/transcriptions")
-        self.assertEqual(cfg.vlm_url, "http://localhost:8090/v1/chat/completions")
-        self.assertEqual(cfg.vlm_model, "gemma-4")
-
-        # Explicit custom paths are preserved as-is
-        cfg2 = ServiceConfig(
-            omnievie_url="https://evie.example.com:8443",
-            crispasr_url="https://asr.example.com/custom/transcribe",
-            vlm_url="https://vlm.example.com/v1/chat/completions",
-            vlm_model="Qwen3-VL",
-        )
-        self.assertEqual(cfg2.crispasr_url, "https://asr.example.com/custom/transcribe")
-        self.assertEqual(cfg2.vlm_url, "https://vlm.example.com/v1/chat/completions")
-
-        # Missing or invalid URLs/models fail fast
-        for bad_kwargs in (
-            {"omnievie_url": "", "crispasr_url": "http://a:1", "vlm_url": "http://b:2", "vlm_model": "m"},
-            {"omnievie_url": "localhost:8092", "crispasr_url": "http://a:1", "vlm_url": "http://b:2", "vlm_model": "m"},
-            {"omnievie_url": "http://e:1", "crispasr_url": "http://a:1", "vlm_url": "http://b:2", "vlm_model": "  "},
-        ):
-            with self.assertRaises(ValueError):
-                ServiceConfig(**bad_kwargs)
+    # Missing or invalid URLs/models fail fast
+    for bad_kwargs in (
+        {
+            "omnievie_url": "",
+            "crispasr_url": "http://a:1",
+            "vlm_url": "http://b:2",
+            "vlm_model": "m"
+        },
+        {
+            "omnievie_url": "localhost:8092",
+            "crispasr_url": "http://a:1",
+            "vlm_url": "http://b:2",
+            "vlm_model": "m"
+        },
+        {
+            "omnievie_url": "http://e:1",
+            "crispasr_url": "http://a:1",
+            "vlm_url": "http://b:2",
+            "vlm_model": "  "
+        },
+    ):
+      with self.assertRaises(ValueError):
+        ServiceConfig(**bad_kwargs)
 
 
 if __name__ == "__main__":
-    unittest.main()
+  unittest.main()
