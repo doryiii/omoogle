@@ -152,7 +152,10 @@ def format_discord_search_reply(
         continue
     see_also_hits.append(h)
 
-  lines: list[str] = [_format_hit_line(top_hit, suppress_embed=False)]
+  lines: list[str] = [
+      f"Query: `{safe_q}`",
+      _format_hit_line(top_hit, suppress_embed=False),
+  ]
 
   if see_also_hits:
     lines.append("")
