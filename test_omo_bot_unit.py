@@ -40,6 +40,7 @@ from omo_index import (
     upsert_video_and_segments,
 )
 from omo_media import (
+    FILENAME_RE,
     PTS_TIME_RE,
     ServiceConfig,
     VideoMeta,
@@ -54,7 +55,12 @@ from omo_media import (
     resolve_safe_frame_path,
     VIDS_ROOT,
 )
-from sync_channel import _remove_video_media_files, index_unindexed_videos, seed_download_archive
+from sync_channel import (
+    YTDLP_FILENAME_TEMPLATE,
+    _remove_video_media_files,
+    index_unindexed_videos,
+    seed_download_archive,
+)
 
 
 class TestOmoMediaAndBot(unittest.TestCase):
@@ -858,6 +864,30 @@ class TestOmoMediaAndBot(unittest.TestCase):
       conn.commit()
       self.assertTrue(is_video_fully_indexed(conn, meta.video_id))
       conn.close()
+
+  def test_ytdlp_byte_bounded_filename_template_preserves_id_and_byte_limit(self):
+    import yt_dlp
+
+    with yt_dlp.YoutubeDL({
+        "outtmpl": f"/very/long/workspace/path/vids/videos/{YTDLP_FILENAME_TEMPLATE}",
+        "quiet": True
+    }) as ydl:
+      for title in ("v2.0 release... " + ("A" * 200), "あ" * 95):
+        info = {
+            "id": "vtPOAjYtm0w",
+            "title": title,
+            "upload_date": "20260808",
+            "ext": "webm",
+        }
+        vid_fn = Path(ydl.prepare_filename(info))
+        json_fn = Path(ydl.prepare_filename(info, "infojson"))
+        # Must stay comfortably under 255 UTF-8 bytes even with .f251.webm.part suffix
+        self.assertLessEqual(len((vid_fn.name + ".f251.webm.part").encode("utf-8")), 230)
+        self.assertLessEqual(len(json_fn.name.encode("utf-8")), 230)
+        m = FILENAME_RE.match(vid_fn.stem)
+        self.assertIsNotNone(m, f"FILENAME_RE failed on {vid_fn.name!r}")
+        self.assertEqual(m.group("id"), "vtPOAjYtm0w")
+        self.assertEqual(vid_fn.with_suffix(".info.json").name, json_fn.name)
 
 
 if __name__ == "__main__":

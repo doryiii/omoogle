@@ -49,6 +49,8 @@ CHANNEL_HANDLE = CHANNEL_URL.rstrip("/")
 ARCHIVE_FILE = VIDS_ROOT / "download_archive.txt"
 DEFAULT_PROD_DB = WORKSPACE_DIR / DEFAULT_DB_FILENAME
 SYNC_LOCK_FILE = WORKSPACE_DIR / SYNC_LOCK_FILENAME
+YTDLP_FILENAME_TEMPLATE = ("%(upload_date>%Y-%m-%d,release_date>%Y-%m-%d|1970-01-01)s - "
+                           "%(title).150B [%(id)s].%(ext)s")
 
 log = logging.getLogger("sync_channel")
 _asr_lock = threading.Lock()
@@ -187,16 +189,12 @@ def download_new_channel_videos(
   rc_by_tab: dict[str, int] = {}
   for tab_name, url, out_dir in tabs:
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_tmpl = str(
-        out_dir /
-        "%(upload_date>%Y-%m-%d,release_date>%Y-%m-%d|1970-01-01)s - %(title)s [%(id)s].%(ext)s")
+    out_tmpl = str(out_dir / YTDLP_FILENAME_TEMPLATE)
     cmd = [
         "yt-dlp",
         "--ignore-config",
         "--socket-timeout",
         "30",
-        "--trim-filenames",
-        "190",
         "--download-archive",
         str(archive_file),
         "--match-filter",
