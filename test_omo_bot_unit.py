@@ -637,25 +637,44 @@ class TestOmoMediaAndBot(unittest.TestCase):
     self.assertEqual(cfg2.crispasr_url, "https://asr.example.com/custom/transcribe")
     self.assertEqual(cfg2.vlm_url, "https://vlm.example.com/v1/chat/completions")
 
-    # Missing or invalid URLs/models fail fast
+    # Missing or invalid URLs/models/cookies fail fast
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as cf:
+      cf.write("# Netscape HTTP Cookie File\n")
+      cf.flush()
+      cfg_c = ServiceConfig(
+          omnievie_url="http://e:1",
+          crispasr_url="http://a:1",
+          vlm_url="http://b:2",
+          vlm_model="m",
+          cookies_file=cf.name,
+      )
+      self.assertEqual(cfg_c.cookies_file, str(Path(cf.name).resolve()))
+
     for bad_kwargs in (
         {
             "omnievie_url": "",
             "crispasr_url": "http://a:1",
             "vlm_url": "http://b:2",
-            "vlm_model": "m"
+            "vlm_model": "m",
         },
         {
             "omnievie_url": "localhost:8092",
             "crispasr_url": "http://a:1",
             "vlm_url": "http://b:2",
-            "vlm_model": "m"
+            "vlm_model": "m",
         },
         {
             "omnievie_url": "http://e:1",
             "crispasr_url": "http://a:1",
             "vlm_url": "http://b:2",
-            "vlm_model": "  "
+            "vlm_model": "  ",
+        },
+        {
+            "omnievie_url": "http://e:1",
+            "crispasr_url": "http://a:1",
+            "vlm_url": "http://b:2",
+            "vlm_model": "m",
+            "cookies_file": "/nonexistent/cookies.txt",
         },
     ):
       with self.assertRaises(ValueError):

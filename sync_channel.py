@@ -156,6 +156,7 @@ def download_new_channel_videos(
     vids_root: Path = VIDS_ROOT,
     archive_file: Path = ARCHIVE_FILE,
     db_path: Path | None = DEFAULT_PROD_DB,
+    cookies_file: str = "",
     rate_limit: str = "8M",
 ) -> dict[str, int]:
   """Checks /shorts, /videos, and /streams for any uploads not yet in download_archive.txt."""
@@ -190,6 +191,7 @@ def download_new_channel_videos(
         "--match-filter",
         "live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live",
         "--write-info-json",
+        "--no-write-playlist-metafiles",
         "--no-overwrites",
         "--continue",
         "--ignore-errors",
@@ -197,9 +199,10 @@ def download_new_channel_videos(
         rate_limit,
         "-o",
         out_tmpl,
-        "--",
-        url,
     ]
+    if cookies_file:
+      cmd.extend(["--cookies", cookies_file])
+    cmd.extend(["--", url])
     log.info("Checking %s: %s...", tab_name, url)
     try:
       proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False, timeout=7200)
@@ -316,7 +319,7 @@ def run_sync_cycle(
     if not acquired:
       log.info("Sync already running; skipping")
       return {"skipped_locked": True, "new_videos": 0, "embedded_segments": 0}
-    download_new_channel_videos(db_path=db_path)
+    download_new_channel_videos(db_path=db_path, cookies_file=services.cookies_file)
     return index_unindexed_videos(services=services, db_path=db_path)
 
 

@@ -67,6 +67,7 @@ class ServiceConfig:
   crispasr_url: str
   vlm_url: str
   vlm_model: str
+  cookies_file: str = ""
 
   def __post_init__(self) -> None:
     object.__setattr__(self, "omnievie_url",
@@ -86,6 +87,15 @@ class ServiceConfig:
       raise ValueError("--vlm-model must not be empty")
     object.__setattr__(self, "vlm_model", model)
 
+    raw_cookies = (self.cookies_file or "").strip()
+    if raw_cookies:
+      cp = Path(raw_cookies).expanduser()
+      if not cp.is_file():
+        raise ValueError(f"--cookies file not found: {raw_cookies}")
+      object.__setattr__(self, "cookies_file", str(cp.resolve()))
+    else:
+      object.__setattr__(self, "cookies_file", "")
+
 
 def add_service_cli_args(parser) -> None:
   """Registers the dependent service CLI flags (validated explicitly per subcommand mode)."""
@@ -93,6 +103,7 @@ def add_service_cli_args(parser) -> None:
   parser.add_argument("--crispasr-url", default="", help="Audio transcriptions URL")
   parser.add_argument("--vlm-url", default="", help="VLM chat completions URL")
   parser.add_argument("--vlm-model", default="", help="VLM model name")
+  parser.add_argument("--cookies", default="", help="Optional cookies.txt file for yt-dlp")
 
 
 def parse_service_config_or_error(parser, args) -> ServiceConfig:
@@ -112,6 +123,7 @@ def parse_service_config_or_error(parser, args) -> ServiceConfig:
         crispasr_url=args.crispasr_url,
         vlm_url=args.vlm_url,
         vlm_model=args.vlm_model,
+        cookies_file=getattr(args, "cookies", ""),
     )
   except ValueError as e:
     parser.error(str(e))

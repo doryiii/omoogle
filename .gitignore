@@ -17,6 +17,7 @@
 *token.txt
 .bot_token*
 *discord*token*
+*cookie*
 
 # Python bytecode & environments
 __pycache__/
