@@ -551,7 +551,7 @@ class TestOmoMediaAndBot(unittest.TestCase):
         "`00:42` - 2026-08-08 video *(cosine 0.812)*\n"
         "\n"
         "-# See also\n"
-        "-# • [Lets talk about tech! ［ Breakfast and Tech with omo! #2 ］]"
+        "-# [Lets talk about tech! ［ Breakfast and Tech with omo! #2 ］]"
         "(<https://youtu.be/aiVM3Q8tgxE?t=615>) "
         "`10:15` - 2025-12-10 stream *(cosine 0.745)*")
     self.assertEqual(msg, expected)

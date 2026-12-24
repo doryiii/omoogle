@@ -31,7 +31,6 @@ from omo_media import (
 log = logging.getLogger("omo_index")
 
 NOISE_THETA = 0.38
-NOISE_BETA = 2.5
 DEFAULT_MIN_SIMILARITY = 0.50
 EVIE_SCALE = 127.0
 EVIE_DIM = 64
@@ -1219,18 +1218,16 @@ class OmoHybridSearchEngine:
       evie_is_video: np.ndarray,
       q_parsed: dict[str, dict],
   ) -> tuple[np.ndarray, np.ndarray, dict[int, str]]:
-    """Vectorized noise-floor MaxSim calibrated across the full corpus snapshot."""
+    """Vectorized weighted MaxSim calibrated across the full corpus snapshot."""
     max1 = np.full(num_segs, -1e9, dtype=np.float32)
     max2 = np.full(num_segs, -1e9, dtype=np.float32)
-    best_raw_cos = np.zeros(num_segs, dtype=np.float32)
     best_field: dict[int, str] = {}
 
     n_rec = len(evie_fields)
     if n_rec == 0:
-      return max1, best_raw_cos, best_field
+      return max1, np.zeros(num_segs, dtype=np.float32), best_field
 
-    rec_scores = np.full(n_rec, -1e9, dtype=np.float32)
-    rec_raw_cos = np.zeros(n_rec, dtype=np.float32)
+    rec_cos = np.full(n_rec, -1e9, dtype=np.float32)
 
     for is_v_flag, q_key in ((True, "video"), (False, "text")):
       idxs = np.where(evie_is_video == is_v_flag)[0]
@@ -1240,7 +1237,6 @@ class OmoHybridSearchEngine:
       w = q_parsed[q_key]["weights"]
       w_sum = max(1e-6, float(np.sum(w)))
 
-      raw_group = np.empty(idxs.size, dtype=np.float32)
       cos_group = np.empty(idxs.size, dtype=np.float32)
       chunk = 512
       for st in range(0, idxs.size, chunk):
@@ -1252,47 +1248,36 @@ class OmoHybridSearchEngine:
         best = np.max(sim, axis=2)
         best = np.where(best > -1e8, best, 0.0)
         cos_group[st:st + chunk] = np.clip((best @ w) / w_sum, 0.0, 1.0)
-        boosted = best + NOISE_BETA * np.maximum(0.0, best - NOISE_THETA)
-        raw_group[st:st + chunk] = (boosted @ w) / w_sum
 
-      rec_scores[idxs] = raw_group
-      rec_raw_cos[idxs] = cos_group
+      rec_cos[idxs] = cos_group
 
-    v_idxs = np.where((evie_is_video) & (rec_scores > -1e8))[0]
-    t_idxs = np.where((~evie_is_video) & (rec_scores > -1e8))[0]
+    v_idxs = np.where((evie_is_video) & (rec_cos > -1e8))[0]
+    t_idxs = np.where((~evie_is_video) & (rec_cos > -1e8))[0]
     if v_idxs.size >= 4 and t_idxs.size >= 4:
-      v_med = float(np.median(rec_scores[v_idxs]))
-      t_med = float(np.median(rec_scores[t_idxs]))
-      v_std = max(0.02, float(np.std(rec_scores[v_idxs])))
-      t_std = max(0.02, float(np.std(rec_scores[t_idxs])))
+      v_med = float(np.median(rec_cos[v_idxs]))
+      t_med = float(np.median(rec_cos[t_idxs]))
+      v_std = max(0.01, float(np.std(rec_cos[v_idxs])))
+      t_std = max(0.01, float(np.std(rec_cos[t_idxs])))
       # Bound std ratio so narrow spoken-only variance never crushes strong visual outliers
       scale = max(0.80, min(1.25, t_std / v_std))
-      rec_scores[v_idxs] = t_med + (rec_scores[v_idxs] - v_med) * scale
-
-      vc_med = float(np.median(rec_raw_cos[v_idxs]))
-      tc_med = float(np.median(rec_raw_cos[t_idxs]))
-      vc_std = max(0.01, float(np.std(rec_raw_cos[v_idxs])))
-      tc_std = max(0.01, float(np.std(rec_raw_cos[t_idxs])))
-      c_scale = max(0.80, min(1.25, tc_std / vc_std))
-      rec_raw_cos[v_idxs] = np.clip(
-          tc_med + (rec_raw_cos[v_idxs] - vc_med) * c_scale,
+      rec_cos[v_idxs] = np.clip(
+          t_med + (rec_cos[v_idxs] - v_med) * scale,
           0.0,
           1.0,
       )
 
     allowed_mask = valid_seg_mask.tolist()
-    for sc, rcos, s_pos, fld in zip(rec_scores.tolist(), rec_raw_cos.tolist(),
-                                    evie_seg_pos.tolist(), evie_fields):
-      if sc <= -1e8 or not allowed_mask[s_pos]:
+    for rcos, s_pos, fld in zip(rec_cos.tolist(), evie_seg_pos.tolist(), evie_fields):
+      if rcos <= -1e8 or not allowed_mask[s_pos]:
         continue
-      if sc > max1[s_pos]:
+      if rcos > max1[s_pos]:
         max2[s_pos] = max1[s_pos]
-        max1[s_pos] = sc
-        best_raw_cos[s_pos] = rcos
+        max1[s_pos] = rcos
         best_field[s_pos] = fld
-      elif sc > max2[s_pos]:
-        max2[s_pos] = sc
+      elif rcos > max2[s_pos]:
+        max2[s_pos] = rcos
 
+    best_raw_cos = np.where(max1 > -1e8, max1, np.float32(0.0))
     combined = np.where(max2 > 0.0, max1 + 0.14 * max2, max1)
     return combined, best_raw_cos, best_field
 
@@ -1376,7 +1361,7 @@ class OmoHybridSearchEngine:
         dsc = float(seg_scores[p])
         sid_to_dense[sid] = dsc
         sid_to_similarity[sid] = float(seg_raw_cos[p])
-        final_scores[sid] = (1.0 / (rrf_k + rk)) + 0.022 * dsc
+        final_scores[sid] = (1.0 / (rrf_k + rk)) + 0.055 * dsc
 
     porter_sc: dict[int, float] = {}
     trigram_sc: dict[int, float] = {}
