@@ -24,7 +24,7 @@ import discord
 import numpy as np
 from PIL import Image
 
-from channel_config import normalize_channel_url, validate_channel_config
+from channel_config import SLASH_COMMAND_NAME, normalize_channel_url, validate_channel_config
 from omo_bot import (
     MAX_RESULTS_COUNT,
     OmoSearchBot,
@@ -33,6 +33,7 @@ from omo_bot import (
     SYNC_INTERVAL_HOURS,
     _safe_code_span_text,
     _safe_inline_text,
+    build_bot,
     format_discord_search_reply,
     format_query_log_line,
 )
@@ -616,6 +617,28 @@ class TestOmoMediaAndBot(unittest.TestCase):
     self.assertFalse(bot.allowed_mentions.roles)
     bot._search_executor.shutdown(wait=False)
     bot._sync_executor.shutdown(wait=False)
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+      cmd_db = Path(tf.name)
+    try:
+      full_bot = build_bot(
+          cmd_db,
+          ServiceConfig(
+              omnievie_url="http://127.0.0.1:9",
+              crispasr_url="http://127.0.0.1:9",
+              vlm_url="http://127.0.0.1:9",
+              vlm_model="m",
+          ),
+      )
+      cmd = full_bot.tree.get_command(SLASH_COMMAND_NAME)
+      self.assertIsNotNone(cmd)
+      payload = cmd.to_dict(full_bot.tree)
+      self.assertEqual(payload["integration_types"], [0, 1])
+      self.assertEqual(payload["contexts"], [0, 1, 2])
+      asyncio.run(full_bot.close())
+    finally:
+      for ext in ("", "-wal", "-shm"):
+        Path(str(cmd_db) + ext).unlink(missing_ok=True)
 
   def test_zero_byte_db_upsert_pruning_diacritics_and_lexical_fallback(self):
     # Verify 0-byte existing file initializes cleanly, diacritic FTS works,

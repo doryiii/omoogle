@@ -237,9 +237,16 @@ class OmoSearchBot(discord.Client):
       log.warning("Command sync failed: %s", e)
 
     if self.application_id:
-      invite_url = (f"https://discord.com/oauth2/authorize?client_id={self.application_id}"
-                    f"&permissions=0&scope=bot%20applications.commands")
-      log.info("Invite URL: %s", invite_url)
+      base_oauth = f"https://discord.com/oauth2/authorize?client_id={self.application_id}"
+      log.info(
+          "Guild install URL: %s&permissions=0&integration_type=0"
+          "&scope=bot%%20applications.commands",
+          base_oauth,
+      )
+      log.info(
+          "User install URL:  %s&integration_type=1&scope=applications.commands",
+          base_oauth,
+      )
 
     self._sync_task = asyncio.create_task(self._periodic_sync_loop())
 
@@ -296,6 +303,8 @@ def build_bot(db_path: Path, services: ServiceConfig) -> OmoSearchBot:
   bot = OmoSearchBot(engine=engine, services=services)
 
   @bot.tree.command(name=SLASH_COMMAND_NAME, description=SLASH_COMMAND_DESCRIPTION)
+  @app_commands.allowed_installs(guilds=True, users=True)
+  @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
   @app_commands.describe(
       query="What to search for",
       filter="Filter by video type (default: all)",
